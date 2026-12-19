@@ -1,8 +1,8 @@
 [package]
-name = "edifier-speaker-control"
-version = "0.1.1"
+name = "edifier-desktop-connect"
+version = "0.2.0"
 edition = "2021"
-description = "Windows desktop control app for supported Edifier ConneX speakers"
+description = "Windows desktop control app for Edifier ConneX speakers"
 license = "MIT"
 
 [dependencies]

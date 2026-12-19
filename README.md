@@ -1,8 +1,8 @@
-# Edifier Speaker Control
+# Edifier Desktop Connect
 
-![Edifier Speaker Control icon](assets/edifier-icon.png)
+![Edifier Desktop Connect icon](assets/edifier-icon.png)
 
-A Windows desktop control app for Edifier speakers that expose a ConneX BLE control service. It finds a connected Edifier audio device through Windows, matches the BLE control endpoint, and selects a model profile from the GATT service.
+Edifier Desktop Connect is a Windows desktop companion for Edifier speakers that expose a ConneX BLE control service. It finds a connected Edifier audio device through Windows, matches the BLE control endpoint, and selects a model profile from the GATT service. Custom EQ includes genre presets, named local profiles, and persistent undo/redo history.
 
 ## Current state
 
@@ -23,6 +23,8 @@ Install the stable Rust toolchain with the MSVC target and Visual Studio C++ bui
 ```powershell
 cargo run --release
 ```
+
+EQ profiles and edit history are stored locally in `%APPDATA%\Edifier Desktop Connect\eq-data.txt`.
 
 The app uses Windows Bluetooth device enumeration to find the connected audio endpoint, then `btleplug` to locate its matching BLE control advertisement by Edifier manufacturer data and the Windows audio MAC. The BLE identity may appear as `EDIFIER BLE` or as an unnamed device. Close ConneX on a phone or tablet if it is holding the speaker's BLE control link.
 

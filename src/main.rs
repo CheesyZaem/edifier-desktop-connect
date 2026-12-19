@@ -2,6 +2,7 @@
 
 mod backend;
 mod protocol;
+mod storage;
 
 use backend::{BackendCommand, BackendEvent};
 use iced::widget::{
@@ -43,12 +44,29 @@ enum Message {
     Mode(u8),
     EqPreview(usize, u8),
     EqCommit(usize),
+    Preset(EqPreset),
+    UndoEq,
+    RedoEq,
+    ProfileName(String),
+    SaveProfile,
+    LoadProfile(usize),
+    DeleteProfile(usize),
     LowCut(u8),
     LowCutCommit,
     Slope(u8),
     AcousticSpace(u8),
     AcousticSpaceCommit,
     DesktopControl(bool),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EqPreset {
+    Bass,
+    Jazz,
+    Rock,
+    Vocals,
+    Acoustic,
+    Flat,
 }
 
 struct App {
@@ -77,6 +95,9 @@ struct App {
     backend_tx: Sender<BackendCommand>,
     backend_events: Receiver<BackendEvent>,
     cancel_connect: Arc<AtomicBool>,
+    user_data: storage::UserData,
+    profile_name: String,
+    drag_start: Option<storage::EqSnapshot>,
 }
 
 impl App {
@@ -108,6 +129,9 @@ impl App {
             backend_tx,
             backend_events,
             cancel_connect,
+            user_data: storage::UserData::load(),
+            profile_name: String::new(),
+            drag_start: None,
         }
     }
 
@@ -150,6 +174,9 @@ impl App {
                 });
             }
             Message::EqPreview(index, gain) => {
+                if self.drag_start.is_none() {
+                    self.drag_start = Some(self.eq_snapshot());
+                }
                 if let Some(band) = self.speaker.eq_bands.get_mut(index) {
                     band.gain = gain;
                 }
@@ -158,6 +185,9 @@ impl App {
                 }
             }
             Message::EqCommit(index) => {
+                if let Some(previous) = self.drag_start.take() {
+                    self.remember_eq(previous);
+                }
                 if let Some(band) = self.speaker.eq_bands.get(index) {
                     let gain = band.gain;
                     if let Some(pending) = self.pending_eq.get_mut(index) {
@@ -169,6 +199,27 @@ impl App {
                         gain,
                         revision: self.edit_revision,
                     });
+                }
+            }
+            Message::Preset(preset) => {
+                let gains = self.preset_gains(preset);
+                self.apply_eq_gains(gains, true);
+            }
+            Message::UndoEq => self.undo_eq(),
+            Message::RedoEq => self.redo_eq(),
+            Message::ProfileName(value) => self.profile_name = value.chars().take(32).collect(),
+            Message::SaveProfile => self.save_profile(),
+            Message::LoadProfile(index) => {
+                if let Some(profile) = self.user_data.profiles.get(index).cloned() {
+                    if profile.model == self.speaker.model {
+                        self.apply_eq_gains(profile.gains, true);
+                    }
+                }
+            }
+            Message::DeleteProfile(index) => {
+                if index < self.user_data.profiles.len() {
+                    self.user_data.profiles.remove(index);
+                    self.persist_data();
                 }
             }
             Message::LowCut(value) => {
@@ -199,6 +250,168 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    fn eq_snapshot(&self) -> storage::EqSnapshot {
+        storage::EqSnapshot {
+            model: self.speaker.model.clone(),
+            mode: self.pending_mode.or(self.speaker.mode),
+            gains: self.speaker.eq_bands.iter().map(|b| b.gain).collect(),
+        }
+    }
+
+    fn remember_eq(&mut self, snapshot: storage::EqSnapshot) {
+        if snapshot.gains.is_empty() {
+            return;
+        }
+        self.user_data.undo.push(snapshot);
+        self.user_data.undo.truncate(50);
+        self.user_data.redo.clear();
+        self.persist_data();
+    }
+
+    fn persist_data(&mut self) {
+        if let Err(error) = self.user_data.save() {
+            self.status = format!("Local EQ save failed: {error}");
+        }
+    }
+
+    fn apply_eq_gains(&mut self, gains: Vec<u8>, record: bool) {
+        if !self.speaker.connected || gains.len() != self.speaker.eq_bands.len() {
+            return;
+        }
+        let old = self.eq_snapshot();
+        if record {
+            self.remember_eq(old);
+        }
+        if let Some(mode) = self.speaker.mode {
+            if mode != 2 {
+                self.pending_mode = Some(2);
+                self.next_revision();
+                let _ = self.backend_tx.send(BackendCommand::SetMode {
+                    mode: 2,
+                    revision: self.edit_revision,
+                });
+            }
+        }
+        for (index, gain) in gains.into_iter().enumerate() {
+            let gain = gain.min(self.speaker.eq_gain_max);
+            if let Some(band) = self.speaker.eq_bands.get_mut(index) {
+                band.gain = gain;
+            }
+            if let Some(pending) = self.pending_eq.get_mut(index) {
+                *pending = Some(gain);
+            }
+            self.next_revision();
+            let _ = self.backend_tx.send(BackendCommand::SetEqBand {
+                index,
+                gain,
+                revision: self.edit_revision,
+            });
+        }
+    }
+
+    fn undo_eq(&mut self) {
+        let model = self.speaker.model.clone();
+        if let Some(pos) = self.user_data.undo.iter().rposition(|s| s.model == model) {
+            let previous = self.user_data.undo.remove(pos);
+            self.user_data.redo.push(self.eq_snapshot());
+            self.persist_data();
+            self.apply_eq_gains(previous.gains, false);
+        }
+    }
+    fn redo_eq(&mut self) {
+        let model = self.speaker.model.clone();
+        if let Some(pos) = self.user_data.redo.iter().rposition(|s| s.model == model) {
+            let next = self.user_data.redo.remove(pos);
+            self.user_data.undo.push(self.eq_snapshot());
+            self.persist_data();
+            self.apply_eq_gains(next.gains, false);
+        }
+    }
+    fn save_profile(&mut self) {
+        let name = self.profile_name.trim().to_owned();
+        if name.is_empty()
+            || self.user_data.profiles.len() >= 10
+            || self.speaker.eq_bands.is_empty()
+        {
+            return;
+        }
+        self.user_data.profiles.push(storage::EqProfile {
+            name,
+            model: self.speaker.model.clone(),
+            gains: self.speaker.eq_bands.iter().map(|b| b.gain).collect(),
+        });
+        self.profile_name.clear();
+        self.persist_data();
+    }
+    fn preset_gains(&self, preset: EqPreset) -> Vec<u8> {
+        let center = i16::from(self.speaker.eq_gain_max / 2);
+        self.speaker
+            .eq_bands
+            .iter()
+            .map(|band| {
+                let f = band.frequency as f32;
+                let db: f32 = match preset {
+                    EqPreset::Flat => 0.0,
+                    EqPreset::Bass => {
+                        if f <= 100.0 {
+                            3.0
+                        } else if f <= 250.0 {
+                            2.0
+                        } else if f <= 500.0 {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    EqPreset::Jazz => {
+                        if f <= 200.0 {
+                            1.5
+                        } else if (500.0..=1500.0).contains(&f) {
+                            -0.5
+                        } else if f >= 4000.0 {
+                            1.0
+                        } else {
+                            0.5
+                        }
+                    }
+                    EqPreset::Rock => {
+                        if f <= 250.0 {
+                            2.0
+                        } else if f <= 500.0 {
+                            -0.5
+                        } else if f <= 2000.0 {
+                            0.5
+                        } else {
+                            1.5
+                        }
+                    }
+                    EqPreset::Vocals => {
+                        if f < 250.0 {
+                            -1.5
+                        } else if f < 1000.0 {
+                            0.5
+                        } else if f < 6000.0 {
+                            2.0
+                        } else {
+                            1.0
+                        }
+                    }
+                    EqPreset::Acoustic => {
+                        if f < 250.0 || f >= 6000.0 {
+                            1.0
+                        } else if f < 2000.0 {
+                            -0.5
+                        } else {
+                            0.5
+                        }
+                    }
+                };
+                (center + (db * 2.0).round() as i16).clamp(0, i16::from(self.speaker.eq_gain_max))
+                    as u8
+            })
+            .collect()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -402,7 +615,7 @@ impl App {
         };
         let header = container(
             row![
-                text("EDIFIER").size(20),
+                text("EDIFIER DESKTOP CONNECT").size(18),
                 text(if self.speaker.model.is_empty() {
                     "Speaker"
                 } else {
@@ -649,6 +862,61 @@ impl App {
         } else {
             self.connection_prompt("Connect to edit EQ")
         };
+        let preset_row = row![
+            preset_button("Bass", EqPreset::Bass),
+            preset_button("Jazz", EqPreset::Jazz),
+            preset_button("Rock", EqPreset::Rock),
+            preset_button("Vocals", EqPreset::Vocals),
+            preset_button("Acoustic", EqPreset::Acoustic),
+            preset_button("Flat", EqPreset::Flat),
+        ]
+        .spacing(8);
+        let history = row![
+            button(text("Undo").size(13))
+                .on_press(Message::UndoEq)
+                .padding([6, 12]),
+            button(text("Redo").size(13))
+                .on_press(Message::RedoEq)
+                .padding([6, 12]),
+            text("Up to 10 saved sets on this PC")
+                .size(12)
+                .color(Color::from_rgba(0.78, 0.81, 0.87, 0.62)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let save_row = row![
+            text_input("Name this EQ", &self.profile_name)
+                .on_input(Message::ProfileName)
+                .width(Length::Fixed(220.0)),
+            button(text("Save set").size(13))
+                .on_press(Message::SaveProfile)
+                .padding([6, 12]),
+            text(format!("{}/10", self.user_data.profiles.len())).size(12),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let saved_sets = self
+            .user_data
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.model == self.speaker.model)
+            .fold(column!().spacing(6), |list, (index, profile)| {
+                list.push(
+                    row![
+                        text(&profile.name).size(14),
+                        Space::new().width(Length::Fill),
+                        button(text("Apply").size(12))
+                            .on_press(Message::LoadProfile(index))
+                            .padding([4, 10]),
+                        button(text("×").size(12))
+                            .on_press(Message::DeleteProfile(index))
+                            .padding([4, 10])
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+            });
         let eq_panel = card(
             column![
                 row![
@@ -663,6 +931,11 @@ impl App {
                     .color(Color::from_rgba(0.78, 0.81, 0.87, 0.62))
                 ],
                 eq_controls,
+                text("PRESETS").size(13),
+                preset_row,
+                history,
+                save_row,
+                saved_sets,
             ]
             .spacing(16),
         );
@@ -867,6 +1140,14 @@ fn mode_button(label: &'static str, mode: u8, app: &App) -> Element<'static, Mes
     }
 }
 
+fn preset_button(label: &'static str, preset: EqPreset) -> Element<'static, Message> {
+    button(text(label).size(13))
+        .on_press(Message::Preset(preset))
+        .padding([7, 12])
+        .style(button::secondary)
+        .into()
+}
+
 fn slope_button(index: u8, selected: u8, enabled: bool) -> Element<'static, Message> {
     let db = [6, 12, 18, 24][index as usize];
     let button = button(text(format!("−{db}")).size(14))
@@ -1028,7 +1309,7 @@ fn format_bt_address(address: u64) -> String {
 
 fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
-        .title("Edifier Speaker Control")
+        .title("Edifier Desktop Connect")
         .window_size(iced::Size::new(1040.0, 740.0))
         .window(iced::window::Settings {
             icon: Some(
