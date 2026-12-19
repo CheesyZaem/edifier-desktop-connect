@@ -657,10 +657,10 @@ impl App {
                 text("WORKSPACE")
                     .size(12)
                     .color(Color::from_rgba(0.72, 0.76, 0.84, 0.62)),
-                nav_button("Overview", Page::Overview, self.page),
-                nav_button("Equalizer", Page::Equalizer, self.page),
-                nav_button("Room", Page::Room, self.page),
-                nav_button("Device", Page::Device, self.page),
+                nav_button("◉", "Overview", Page::Overview, self.page),
+                nav_button("☷", "Equalizer", Page::Equalizer, self.page),
+                nav_button("⌖", "Room", Page::Room, self.page),
+                nav_button("▣", "Device", Page::Device, self.page),
                 Space::new().height(Length::Fill),
                 text(if self.speaker.connected {
                     "● Connected"
@@ -1178,11 +1178,23 @@ impl App {
     }
 }
 
-fn nav_button(label: &'static str, page: Page, selected: Page) -> Element<'static, Message> {
-    let control = button(text(label).size(14))
-        .on_press(Message::SelectPage(page))
-        .width(Length::Fill)
-        .padding([12, 16]);
+fn nav_button(
+    icon: &'static str,
+    label: &'static str,
+    page: Page,
+    selected: Page,
+) -> Element<'static, Message> {
+    let control = button(
+        row![
+            text(icon).size(16).width(Length::Fixed(20.0)),
+            text(label).size(14)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Message::SelectPage(page))
+    .width(Length::Fill)
+    .padding([12, 16]);
     if page == selected {
         control.style(button::primary).into()
     } else {
