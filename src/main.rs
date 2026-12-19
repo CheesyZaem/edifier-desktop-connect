@@ -6,7 +6,7 @@ mod storage;
 
 use backend::{BackendCommand, BackendEvent};
 use iced::widget::{
-    button, column, container, row, rule, scrollable, slider, text, text_input, tooltip,
+    button, column, container, image, row, rule, scrollable, slider, text, text_input, tooltip,
     vertical_slider, Space,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
@@ -738,15 +738,17 @@ impl App {
         } else {
             "—".into()
         };
+        let device_model = if self.speaker.model.is_empty() {
+            self.selected_model.as_str()
+        } else {
+            self.speaker.model.as_str()
+        };
+        let device_visual = device_visual(device_model, 260.0);
         let connection = card(
             column![
                 text("SPEAKER").size(16),
-                text(if self.speaker.connected {
-                    format!("{} connected", self.speaker.model)
-                } else {
-                    self.selected_model.clone()
-                })
-                .size(24),
+                device_visual,
+                text(format!("{device_model} connected")).size(24),
                 tooltip(
                     text(address),
                     text("Windows audio endpoint"),
@@ -821,7 +823,7 @@ impl App {
         };
         let panel = container(
             column![
-                text("◉").size(32).color(Color::from_rgb(0.48, 0.68, 0.98)),
+                device_visual(&self.selected_model, 180.0),
                 text(title).size(24),
                 text(detail)
                     .size(14)
@@ -1199,6 +1201,113 @@ fn nav_button(
         control.style(button::primary).into()
     } else {
         control.style(button::text).into()
+    }
+}
+
+fn device_image(model: &str) -> Option<image::Handle> {
+    use std::sync::OnceLock;
+
+    static IMAGES: OnceLock<Vec<(&str, image::Handle)>> = OnceLock::new();
+    let images = IMAGES.get_or_init(|| {
+        vec![
+            (
+                "MR3",
+                image::Handle::from_rgba(
+                    360,
+                    360,
+                    include_bytes!("../assets/devices/mr3.rgba").to_vec(),
+                ),
+            ),
+            (
+                "MR4.5",
+                image::Handle::from_rgba(
+                    360,
+                    360,
+                    include_bytes!("../assets/devices/mr4-5.rgba").to_vec(),
+                ),
+            ),
+            (
+                "MR5",
+                image::Handle::from_rgba(
+                    360,
+                    360,
+                    include_bytes!("../assets/devices/mr5.rgba").to_vec(),
+                ),
+            ),
+            (
+                "M60",
+                image::Handle::from_rgba(
+                    360,
+                    360,
+                    include_bytes!("../assets/devices/m60.rgba").to_vec(),
+                ),
+            ),
+            (
+                "M90",
+                image::Handle::from_rgba(
+                    360,
+                    360,
+                    include_bytes!("../assets/devices/m90.rgba").to_vec(),
+                ),
+            ),
+            (
+                "S880DB MKII",
+                image::Handle::from_rgba(
+                    360,
+                    360,
+                    include_bytes!("../assets/devices/s880db-mkii.rgba").to_vec(),
+                ),
+            ),
+            (
+                "R2750DB MKII",
+                image::Handle::from_rgba(
+                    360,
+                    360,
+                    include_bytes!("../assets/devices/r2750db-mkii.rgba").to_vec(),
+                ),
+            ),
+        ]
+    });
+
+    let model = model.to_ascii_uppercase();
+    let key = if model.contains("MR4.5") || model.contains("MR4-5") {
+        "MR4.5"
+    } else if model.contains("MR3") {
+        "MR3"
+    } else if model.contains("MR5") {
+        "MR5"
+    } else if model.contains("M60") {
+        "M60"
+    } else if model.contains("M90") {
+        "M90"
+    } else if model.contains("S880DB") {
+        "S880DB MKII"
+    } else if model.contains("R2750DB") {
+        "R2750DB MKII"
+    } else {
+        return None;
+    };
+
+    images
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, handle)| handle.clone())
+}
+
+fn device_visual(model: &str, height: f32) -> Element<'static, Message> {
+    if let Some(handle) = device_image(model) {
+        image::Image::new(handle)
+            .width(Length::Fill)
+            .height(Length::Fixed(height))
+            .content_fit(iced::ContentFit::Contain)
+            .into()
+    } else {
+        container(text("◉").size(48).color(Color::from_rgb(0.48, 0.68, 0.98)))
+            .width(Length::Fill)
+            .height(Length::Fixed(height))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
     }
 }
 

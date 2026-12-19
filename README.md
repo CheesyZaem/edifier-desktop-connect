@@ -8,6 +8,7 @@ Edifier Desktop Connect is a Windows desktop companion for Edifier speakers that
 
 - Windows device check for connected Edifier Bluetooth devices and their paired BLE endpoints.
 - Current verified profiles: MR3 and MR5. The profile supplies its GATT service, EQ band count, and gain scale.
+- The Overview includes product images for MR3, MR4.5, MR5, M60, M90, S880DB MKII, and R2750DB MKII. Image matching is independent of control support; only verified BLE profiles receive commands.
 - Sound mode, volume, custom EQ, low cutoff, filter slope, acoustic space, and desktop control for supported profiles.
 - EQ and acoustic changes are written to the speaker and read back.
 - The connect action checks the connected Windows audio endpoint and locates its matching Edifier BLE control beacon. Firmware flashing and power-off are not implemented.
