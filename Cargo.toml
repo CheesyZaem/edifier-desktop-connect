@@ -1,0 +1,17 @@
+[package]
+name = "edifier-speaker-control"
+version = "0.1.0"
+edition = "2021"
+description = "Windows desktop control app for supported Edifier ConneX speakers"
+license = "MIT"
+
+[dependencies]
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio"] }
+futures = "0.3"
+uuid = "1"
+
+[target.'cfg(windows)'.dependencies]
+btleplug = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+windows = { version = "0.61", features = ["Devices_Bluetooth", "Devices_Enumeration"] }
+
