@@ -6,7 +6,8 @@ mod storage;
 
 use backend::{BackendCommand, BackendEvent};
 use iced::widget::{
-    button, column, container, row, rule, slider, text, text_input, tooltip, vertical_slider, Space,
+    button, column, container, row, rule, scrollable, slider, text, text_input, tooltip,
+    vertical_slider, Space,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
 use std::sync::mpsc::{Receiver, Sender};
@@ -197,6 +198,7 @@ impl App {
                     let _ = self.backend_tx.send(BackendCommand::SetEqBand {
                         index,
                         gain,
+                        custom: self.pending_mode.or(self.speaker.mode) != Some(2),
                         revision: self.edit_revision,
                     });
                 }
@@ -284,17 +286,9 @@ impl App {
         if record {
             self.remember_eq(old);
         }
-        if let Some(mode) = self.speaker.mode {
-            if mode != 2 {
-                self.pending_mode = Some(2);
-                self.next_revision();
-                let _ = self.backend_tx.send(BackendCommand::SetMode {
-                    mode: 2,
-                    revision: self.edit_revision,
-                });
-            }
-        }
-        for (index, gain) in gains.into_iter().enumerate() {
+        let custom = self.pending_mode.or(self.speaker.mode) != Some(2);
+        self.speaker.mode = Some(2);
+        for (index, gain) in gains.iter().copied().enumerate() {
             let gain = gain.min(self.speaker.eq_gain_max);
             if let Some(band) = self.speaker.eq_bands.get_mut(index) {
                 band.gain = gain;
@@ -302,13 +296,16 @@ impl App {
             if let Some(pending) = self.pending_eq.get_mut(index) {
                 *pending = Some(gain);
             }
-            self.next_revision();
-            let _ = self.backend_tx.send(BackendCommand::SetEqBand {
-                index,
-                gain,
-                revision: self.edit_revision,
-            });
         }
+        self.next_revision();
+        let _ = self.backend_tx.send(BackendCommand::SetEqBands {
+            gains: gains
+                .into_iter()
+                .map(|gain| gain.min(self.speaker.eq_gain_max))
+                .collect(),
+            custom,
+            revision: self.edit_revision,
+        });
     }
 
     fn undo_eq(&mut self) {
@@ -684,12 +681,29 @@ impl App {
             Page::Room => self.room(),
             Page::Device => self.device(),
         };
-        let content_area = container(content)
-            .padding(24)
+        let center_empty_state = self.page == Page::Overview && !self.speaker.connected;
+        let content_area = if center_empty_state {
+            let centered = column![
+                Space::new().height(Length::Fill),
+                container(content)
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+                Space::new().height(Length::Fill),
+            ]
             .width(Length::Fill)
-            .max_width(920)
-            .center_x(Length::Fill)
             .height(Length::Fill);
+            container(centered)
+                .padding(24)
+                .width(Length::Fill)
+                .height(Length::Fill)
+        } else {
+            container(scrollable(content).width(Length::Fill).height(Length::Fill))
+                .padding(24)
+                .width(Length::Fill)
+                .max_width(920)
+                .center_x(Length::Fill)
+                .height(Length::Fill)
+        };
         let body = row![navigation, rule::vertical(1), content_area].height(Length::Fill);
 
         container(column![header, body].height(Length::Fill))
@@ -771,6 +785,7 @@ impl App {
             row![connection, controls].spacing(16)
         ]
         .spacing(16)
+        .height(Length::Fill)
         .into()
     }
 
@@ -807,6 +822,7 @@ impl App {
                     .color(Color::from_rgba(0.78, 0.81, 0.87, 0.72)),
                 action,
             ]
+            .width(Length::Fill)
             .align_x(Alignment::Center)
             .spacing(16)
             .padding(24),
@@ -814,14 +830,7 @@ impl App {
         .max_width(560)
         .width(Length::Fill)
         .style(card_style);
-        column![
-            text("Overview").size(24),
-            Space::new().height(Length::Fill),
-            container(panel).center_x(Length::Fill),
-            Space::new().height(Length::Fill),
-        ]
-        .spacing(16)
-        .into()
+        panel.into()
     }
 
     fn equalizer(&self) -> Element<'_, Message> {

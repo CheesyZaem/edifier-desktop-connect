@@ -30,6 +30,12 @@ pub enum BackendCommand {
     SetEqBand {
         index: usize,
         gain: u8,
+        custom: bool,
+        revision: u64,
+    },
+    SetEqBands {
+        gains: Vec<u8>,
+        custom: bool,
         revision: u64,
     },
     SetTuning {
@@ -39,7 +45,6 @@ pub enum BackendCommand {
         desktop_control: Option<bool>,
         revision: u64,
     },
-    Refresh,
 }
 
 #[derive(Clone, Debug)]
@@ -79,11 +84,8 @@ pub fn spawn_backend() -> (
             cancel_connect: worker_cancel,
         };
         loop {
-            match command_rx.recv_timeout(Duration::from_secs(4)) {
+            match command_rx.recv() {
                 Ok(command) => runtime.block_on(backend.handle(command)),
-                Err(mpsc::RecvTimeoutError::Timeout) if backend.session.is_some() => {
-                    runtime.block_on(backend.handle(BackendCommand::Refresh));
-                }
                 Err(_) => break,
             }
         }
@@ -107,14 +109,6 @@ impl Backend {
                     let _ = session.peripheral.disconnect().await;
                 }
                 let _ = self.events.send(BackendEvent::Disconnected);
-            }
-            BackendCommand::Refresh => {
-                if let Some(session) = &mut self.session {
-                    match session.refresh().await {
-                        Ok(()) => self.publish_state(None),
-                        Err(_) => {}
-                    }
-                }
             }
             other => {
                 let revision = other.revision();
@@ -178,6 +172,7 @@ impl BackendCommand {
             Self::SetMode { revision, .. }
             | Self::SetVolume { revision, .. }
             | Self::SetEqBand { revision, .. }
+            | Self::SetEqBands { revision, .. }
             | Self::SetTuning { revision, .. } => *revision,
             _ => 0,
         }
@@ -402,11 +397,38 @@ impl Session {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 self.query(0xD5).await?;
             }
-            BackendCommand::SetEqBand { index, gain, .. } => {
+            BackendCommand::SetEqBand {
+                index,
+                gain,
+                custom,
+                ..
+            } => {
+                if custom {
+                    self.write(0xC4, &protocol::tuning_payload(&self.state, 2))
+                        .await?;
+                    self.state.mode = Some(2);
+                }
                 let payload = protocol::eq_band_payload(&self.state, index, gain)
                     .ok_or_else(|| "EQ band state is not available.".to_string())?;
                 self.write(0x44, &payload).await?;
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                self.query(0x43).await?;
+            }
+            BackendCommand::SetEqBands { gains, custom, .. } => {
+                if gains.len() != self.profile.eq_band_count() {
+                    return Err("EQ band count does not match the connected speaker.".into());
+                }
+                if custom {
+                    self.write(0xC4, &protocol::tuning_payload(&self.state, 2))
+                        .await?;
+                    self.state.mode = Some(2);
+                }
+                for (index, gain) in gains.into_iter().enumerate() {
+                    let payload = protocol::eq_band_payload(&self.state, index, gain)
+                        .ok_or_else(|| "EQ band state is not available.".to_string())?;
+                    self.write(0x44, &payload).await?;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
                 self.query(0x43).await?;
             }
             BackendCommand::SetTuning {
@@ -434,9 +456,7 @@ impl Session {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 self.query(0xD5).await?;
             }
-            BackendCommand::Connect { .. }
-            | BackendCommand::Disconnect
-            | BackendCommand::Refresh => unreachable!(),
+            BackendCommand::Connect { .. } | BackendCommand::Disconnect => unreachable!(),
         }
         Ok(())
     }
