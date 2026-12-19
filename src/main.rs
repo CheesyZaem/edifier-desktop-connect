@@ -1034,8 +1034,8 @@ fn main() -> iced::Result {
             icon: Some(
                 iced::window::icon::from_rgba(
                     include_bytes!("../assets/edifier-icon.rgba").to_vec(),
-                    64,
-                    64,
+                    256,
+                    256,
                 )
                 .expect("valid embedded application icon"),
             ),
