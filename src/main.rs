@@ -823,7 +823,6 @@ impl App {
         };
         let panel = container(
             column![
-                device_visual(&self.selected_model, 180.0),
                 text(title).size(24),
                 text(detail)
                     .size(14)
