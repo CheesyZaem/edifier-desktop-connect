@@ -626,6 +626,7 @@ impl App {
                     text(status_caption)
                         .size(12)
                         .width(Length::FillPortion(2))
+                        .align_x(text::Alignment::Right)
                         .wrapping(text::Wrapping::Word),
                     text(self.status.as_str()),
                     tooltip::Position::Bottom,
