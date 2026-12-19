@@ -1,6 +1,6 @@
 # Edifier Desktop Connect
 
-![Edifier Desktop Connect icon](assets/edifier-icon.png)
+![Edifier Desktop Connect logo](assets/edifier-icon.png)
 
 Edifier Desktop Connect is a Windows desktop companion for Edifier speakers that expose a ConneX BLE control service. It finds a connected Edifier audio device through Windows, matches the BLE control endpoint, and selects a model profile from the GATT service. Custom EQ includes genre presets, named local profiles, and persistent undo/redo history.
 

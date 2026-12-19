@@ -4,6 +4,10 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/edifier-icon.ico");
+    println!("cargo:rerun-if-changed=assets/edifier-icon.svg");
+    println!("cargo:rerun-if-changed=assets/edifier-icon.rgba");
+    println!("cargo:rerun-if-changed=assets/edifier-mark.png");
+    println!("cargo:rerun-if-changed=tools/generate-icon.ps1");
     println!("cargo:rerun-if-changed=assets/edifier-icon.rc");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

@@ -1,48 +1,45 @@
 Add-Type -AssemblyName System.Drawing
+Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool DestroyIcon(System.IntPtr handle);'
 
 $iconSize = 256
+$sourcePath = Join-Path $PSScriptRoot '..\assets\edifier-mark.png'
 $bitmap = New-Object System.Drawing.Bitmap($iconSize, $iconSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
 $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-$graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+$graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+$graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
 $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
 $graphics.Clear([System.Drawing.Color]::Transparent)
 
-$tile = New-Object System.Drawing.Drawing2D.GraphicsPath
-$radius = 48
-$tile.AddArc(16, 16, $radius, $radius, 180, 90)
-$tile.AddArc(192, 16, $radius, $radius, 270, 90)
-$tile.AddArc(192, 192, $radius, $radius, 0, 90)
-$tile.AddArc(16, 192, $radius, $radius, 90, 90)
-$tile.CloseFigure()
-$tileBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 18, 27, 43))
-$graphics.FillPath($tileBrush, $tile)
+$source = [System.Drawing.Image]::FromFile($sourcePath)
+try {
+    $graphics.DrawImage($source, 0, 0, $iconSize, $iconSize)
+}
+finally {
+    $source.Dispose()
+}
 
-$speakerBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 225, 235, 250))
-$speakerPoints = [System.Drawing.Point[]]@(
-    [System.Drawing.Point]::new(64, 104),
-    [System.Drawing.Point]::new(98, 104),
-    [System.Drawing.Point]::new(145, 68),
-    [System.Drawing.Point]::new(157, 76),
-    [System.Drawing.Point]::new(157, 180),
-    [System.Drawing.Point]::new(145, 188),
-    [System.Drawing.Point]::new(98, 152),
-    [System.Drawing.Point]::new(64, 152)
-)
-$graphics.FillPolygon($speakerBrush, $speakerPoints)
+$assetsPath = Join-Path $PSScriptRoot '..\assets'
+$pngPath = Join-Path $assetsPath 'edifier-icon.png'
+$bitmap.Save($pngPath, [System.Drawing.Imaging.ImageFormat]::Png)
 
-$wavePen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 57, 211, 184), 12)
-$wavePen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
-$wavePen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
-$graphics.DrawArc($wavePen, 128, 84, 72, 88, -58, 116)
-$graphics.DrawArc($wavePen, 126, 57, 118, 142, -58, 116)
+$svg = @'
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <image width="512" height="512" href="edifier-mark.png" />
+</svg>
+'@
+[System.IO.File]::WriteAllText((Join-Path $assetsPath 'edifier-icon.svg'), $svg.Trim() + "`n", [System.Text.UTF8Encoding]::new($false))
 
-New-Item -ItemType Directory -Force -Path "assets" | Out-Null
-$bitmap.Save("assets/edifier-icon.png", [System.Drawing.Imaging.ImageFormat]::Png)
 $iconHandle = $bitmap.GetHicon()
 $icon = [System.Drawing.Icon]::FromHandle($iconHandle)
-$stream = [System.IO.File]::Create("assets/edifier-icon.ico")
-$icon.Save($stream)
-$stream.Dispose()
+$stream = [System.IO.File]::Create((Join-Path $assetsPath 'edifier-icon.ico'))
+try {
+    $icon.Save($stream)
+}
+finally {
+    $stream.Dispose()
+    $icon.Dispose()
+    [void][Win32.NativeMethods]::DestroyIcon($iconHandle)
+}
 
 $rgba = [byte[]]::new($iconSize * $iconSize * 4)
 $rect = New-Object System.Drawing.Rectangle(0, 0, $iconSize, $iconSize)
@@ -56,8 +53,7 @@ for ($i = 0; $i -lt $bgra.Length; $i += 4) {
     $rgba[$i + 2] = $bgra[$i]
     $rgba[$i + 3] = $bgra[$i + 3]
 }
-[System.IO.File]::WriteAllBytes("assets/edifier-icon.rgba", $rgba)
+[System.IO.File]::WriteAllBytes((Join-Path $assetsPath 'edifier-icon.rgba'), $rgba)
 
-$icon.Dispose()
 $graphics.Dispose()
 $bitmap.Dispose()
