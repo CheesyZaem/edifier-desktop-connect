@@ -104,7 +104,7 @@ struct App {
 impl App {
     fn boot() -> Self {
         let (backend_tx, backend_events, cancel_connect) = backend::spawn_backend();
-        Self {
+        let mut app = Self {
             page: Page::Overview,
             status: "Not connected".into(),
             connected_devices: Vec::new(),
@@ -133,7 +133,9 @@ impl App {
             user_data: storage::UserData::load(),
             profile_name: String::new(),
             drag_start: None,
-        }
+        };
+        app.find_speaker();
+        app
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
