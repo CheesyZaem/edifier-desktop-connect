@@ -932,28 +932,77 @@ impl App {
                     .align_y(Alignment::Center),
                 )
             });
-        let eq_panel = card(
-            column![
-                row![
-                    text("CUSTOM EQ").size(16),
-                    Space::new().width(Length::Fill),
-                    text(if self.speaker.connected {
-                        &self.speaker.eq_name
-                    } else {
-                        "Connect speaker"
-                    })
-                    .size(12)
-                    .color(Color::from_rgba(0.78, 0.81, 0.87, 0.62))
-                ],
-                eq_controls,
-                text("PRESETS").size(13),
-                preset_row,
-                history,
-                save_row,
-                saved_sets,
-            ]
-            .spacing(16),
-        );
+        let mode = self.pending_mode.or(self.speaker.mode);
+        let eq_panel: Element<'_, Message> = if self.speaker.connected && mode != Some(2) {
+            container(
+                column![
+                    row![
+                        text("CUSTOM EQ")
+                            .size(16)
+                            .color(Color::from_rgba(0.78, 0.81, 0.87, 0.55)),
+                        Space::new().width(Length::Fill),
+                        text(if mode == Some(0) {
+                            "Monitor mode"
+                        } else {
+                            "Music mode"
+                        })
+                        .size(12)
+                        .color(Color::from_rgba(0.78, 0.81, 0.87, 0.48)),
+                    ],
+                    text(format!(
+                        "{} bands · {} saved sets",
+                        self.speaker.eq_bands.len(),
+                        self.user_data
+                            .profiles
+                            .iter()
+                            .filter(|p| p.model == self.speaker.model)
+                            .count()
+                    ))
+                    .size(14)
+                    .color(Color::from_rgba(0.78, 0.81, 0.87, 0.48)),
+                    row![
+                        text("Switch to Custom mode to edit equalizer settings.")
+                            .size(13)
+                            .color(Color::from_rgba(0.78, 0.81, 0.87, 0.55)),
+                        Space::new().width(Length::Fill),
+                        button(text("Switch to Custom").size(14))
+                            .on_press(Message::Mode(2))
+                            .padding([8, 16])
+                            .style(button::primary),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(16),
+            )
+            .padding(16)
+            .width(Length::Fill)
+            .style(inactive_card_style)
+            .into()
+        } else {
+            card(
+                column![
+                    row![
+                        text("CUSTOM EQ").size(16),
+                        Space::new().width(Length::Fill),
+                        text(if self.speaker.connected {
+                            &self.speaker.eq_name
+                        } else {
+                            "Connect speaker"
+                        })
+                        .size(12)
+                        .color(Color::from_rgba(0.78, 0.81, 0.87, 0.62))
+                    ],
+                    eq_controls,
+                    text("PRESETS").size(13),
+                    preset_row,
+                    history,
+                    save_row,
+                    saved_sets,
+                ]
+                .spacing(16),
+            )
+        };
         column![
             text("Equalizer").size(24),
             card(column![text("SOUND MODE").size(16), modes].spacing(12)),
@@ -1207,6 +1256,18 @@ fn card_style(_: &Theme) -> container::Style {
         background: Some(Background::Color(Color::from_rgb(0.105, 0.12, 0.145))),
         border: Border {
             color: Color::from_rgba(0.68, 0.73, 0.82, 0.15),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+fn inactive_card_style(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.085, 0.095, 0.11))),
+        border: Border {
+            color: Color::from_rgba(0.68, 0.73, 0.82, 0.1),
             width: 1.0,
             radius: 8.0.into(),
         },
