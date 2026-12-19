@@ -610,7 +610,7 @@ impl App {
         let status_caption = if self.speaker.connected {
             "Connected".to_owned()
         } else {
-            self.status.chars().take(56).collect()
+            self.status.clone()
         };
         let header = container(
             row![
@@ -623,8 +623,11 @@ impl App {
                 .size(20),
                 Space::new().width(Length::Fill),
                 tooltip(
-                    text(status_caption).size(14),
-                    text("Connection and synchronization status"),
+                    text(status_caption)
+                        .size(12)
+                        .width(Length::FillPortion(2))
+                        .wrapping(text::Wrapping::Word),
+                    text(self.status.as_str()),
                     tooltip::Position::Bottom,
                 ),
                 button(text(if self.connecting {
