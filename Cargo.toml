@@ -1,17 +1,18 @@
 [package]
 name = "edifier-desktop-connect"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 description = "Windows desktop control app for Edifier ConneX speakers"
 license = "MIT"
 
 [dependencies]
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "image-without-codecs"] }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "image-without-codecs", "svg"] }
 futures = "0.3"
 uuid = "1"
 
 [target.'cfg(windows)'.dependencies]
 btleplug = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
-windows = { version = "0.61", features = ["Devices_Bluetooth", "Devices_Enumeration"] }
+wasapi = "0.28"
+windows = { version = "0.61", features = ["Devices_Bluetooth", "Devices_Enumeration", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Media_Control"] }
 

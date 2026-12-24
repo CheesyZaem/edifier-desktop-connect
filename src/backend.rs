@@ -1,6 +1,6 @@
 use crate::protocol::{self, SpeakerState};
 use btleplug::api::{
-    Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
+    Central, CentralEvent, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
 };
 use btleplug::platform::{Manager, Peripheral};
 use futures::StreamExt;
@@ -208,6 +208,7 @@ impl Session {
             .map_err(|e| format!("Bluetooth adapters: {e}"))?;
         let classic_mac = address_bytes(classic_address);
         let mut matched: Option<Peripheral> = None;
+        let mut unreadable_advertisements = 0usize;
 
         for adapter in adapters {
             check_cancel(cancel)?;
@@ -217,6 +218,10 @@ impl Session {
             let _ = events.send(BackendEvent::Progress(
                 "Opening the Edifier control lookup…".into(),
             ));
+            let mut advertisements = tokio::time::timeout(Duration::from_secs(5), adapter.events())
+                .await
+                .map_err(|_| "Timed out opening the BLE advertisement stream.".to_string())?
+                .map_err(|error| format!("BLE advertisement stream: {error}"))?;
             tokio::time::timeout(
                 Duration::from_secs(5),
                 adapter.start_scan(ScanFilter::default()),
@@ -224,44 +229,82 @@ impl Session {
             .await
             .map_err(|_| "Timed out starting the Edifier control-link lookup.".to_string())?
             .map_err(|e| format!("BLE control-link lookup: {e}"))?;
-            for scan_round in 1..=6 {
+            let scan_started = Instant::now();
+            let scan_deadline = scan_started + Duration::from_secs(20);
+            let mut next_progress = Instant::now() + Duration::from_secs(2);
+            let _ = events.send(BackendEvent::Progress(
+                "Listening for the speaker control advertisement…".into(),
+            ));
+            while Instant::now() < scan_deadline {
                 if cancel.load(Ordering::Relaxed) {
                     let _ = tokio::time::timeout(Duration::from_secs(2), adapter.stop_scan()).await;
                     return Err("Connection cancelled.".into());
                 }
-                let _ = events.send(BackendEvent::Progress(format!(
-                    "Looking for speaker control link · attempt {scan_round}/6…"
-                )));
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), adapter.stop_scan()).await;
-                    return Err("Connection cancelled.".into());
-                }
-                let peripherals =
-                    tokio::time::timeout(Duration::from_secs(5), adapter.peripherals())
+                let remaining = scan_deadline.saturating_duration_since(Instant::now());
+                let wait = remaining.min(Duration::from_millis(200));
+                match tokio::time::timeout(wait, advertisements.next()).await {
+                    Ok(Some(
+                        CentralEvent::DeviceDiscovered(id)
+                        | CentralEvent::DeviceUpdated(id)
+                        | CentralEvent::ManufacturerDataAdvertisement { id, .. }
+                        | CentralEvent::ServiceDataAdvertisement { id, .. }
+                        | CentralEvent::ServicesAdvertisement { id, .. },
+                    )) => {
+                        let peripheral = match tokio::time::timeout(
+                            Duration::from_secs(1),
+                            adapter.peripheral(&id),
+                        )
                         .await
-                        .map_err(|_| "Timed out listing Windows-known BLE devices.".to_string())?
-                        .unwrap_or_default();
-                for peripheral in peripherals {
-                    let Ok(Ok(Some(properties))) =
-                        tokio::time::timeout(Duration::from_secs(3), peripheral.properties()).await
-                    else {
-                        continue;
-                    };
-                    let manufacturer_match = properties
-                        .manufacturer_data
-                        .get(&protocol::EDIFIER_MANUFACTURER_ID)
-                        .is_some_and(|manufacturer| {
-                            manufacturer_matches(manufacturer, &classic_mac)
-                        });
-                    let name = properties.local_name.as_deref().unwrap_or_default();
-                    if manufacturer_match || name.to_ascii_lowercase().contains("edifier ble") {
-                        matched = Some(peripheral);
-                        break;
+                        {
+                            Ok(Ok(peripheral)) => peripheral,
+                            Ok(Err(_)) | Err(_) => {
+                                unreadable_advertisements += 1;
+                                continue;
+                            }
+                        };
+                        let properties = match tokio::time::timeout(
+                            Duration::from_secs(1),
+                            peripheral.properties(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(properties))) => properties,
+                            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                                unreadable_advertisements += 1;
+                                continue;
+                            }
+                        };
+                        let manufacturer_match = properties
+                            .manufacturer_data
+                            .get(&protocol::EDIFIER_MANUFACTURER_ID)
+                            .is_some_and(|manufacturer| {
+                                manufacturer_matches(manufacturer, &classic_mac)
+                            });
+                        let name = properties.local_name.as_deref().unwrap_or_default();
+                        if manufacturer_match || name.to_ascii_lowercase().contains("edifier ble") {
+                            matched = Some(peripheral);
+                        }
                     }
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(2), adapter.stop_scan()).await;
+                        return Err("BLE advertisement event stream ended unexpectedly.".into());
+                    }
+                    Err(_) => {}
                 }
                 if matched.is_some() {
                     break;
+                }
+                if Instant::now() >= next_progress {
+                    let elapsed = Instant::now()
+                        .duration_since(scan_started)
+                        .as_secs()
+                        .min(20);
+                    let _ = events.send(BackendEvent::Progress(format!(
+                        "Looking for speaker control link · {elapsed}/20 seconds…"
+                    )));
+                    next_progress = Instant::now() + Duration::from_secs(2);
                 }
             }
             let _ = tokio::time::timeout(Duration::from_secs(2), adapter.stop_scan()).await;
@@ -271,7 +314,13 @@ impl Session {
         }
 
         let peripheral = matched.ok_or_else(|| {
-            "Windows sees the Edifier audio device, but its control link was not found. Briefly press the speaker's Bluetooth button, close ConneX on other devices, and retry.".to_string()
+            let mut message = "Windows sees the Edifier audio device, but its control link was not found. Briefly press the speaker's Bluetooth button, close ConneX on other devices, and retry.".to_string();
+            if unreadable_advertisements > 0 {
+                message.push_str(&format!(
+                    " Windows also failed to inspect {unreadable_advertisements} nearby BLE advertisement(s)."
+                ));
+            }
+            message
         })?;
 
         let mut connected = false;

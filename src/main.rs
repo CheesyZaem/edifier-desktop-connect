@@ -1,15 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod media_controls;
 mod protocol;
+mod spectrum;
 mod storage;
 
 use backend::{BackendCommand, BackendEvent};
 use iced::widget::{
-    button, column, container, image, row, rule, scrollable, slider, text, text_input, tooltip,
-    vertical_slider, Space,
+    button, column, container, image, row, rule, scrollable, slider, stack, svg, text, text_input,
+    tooltip, vertical_slider, Space,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
+use media_controls::MediaAction;
+use spectrum::{CaptureCommand, CaptureEvent, DISPLAY_RANGE_DB};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -42,6 +46,7 @@ enum Message {
     VolumeCommit,
     VolumeDown,
     VolumeUp,
+    ToggleSpeakerMute,
     Mode(u8),
     EqPreview(usize, u8),
     EqCommit(usize),
@@ -58,6 +63,7 @@ enum Message {
     AcousticSpace(u8),
     AcousticSpaceCommit,
     DesktopControl(bool),
+    Playback(MediaAction),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,10 +82,22 @@ struct App {
     connected_devices: Vec<String>,
     selected_model: String,
     speaker: protocol::SpeakerState,
+    last_nonzero_volume: Option<u8>,
     low_cut: u8,
     slope: u8,
     acoustic_space: u8,
     desktop_control: bool,
+    is_playing: bool,
+    playback_error: Option<String>,
+    playback_status_error: Option<String>,
+    playback_status_events: Receiver<Result<bool, String>>,
+    spectrum_tx: Sender<CaptureCommand>,
+    spectrum_events: Receiver<CaptureEvent>,
+    spectrum_capture_active: bool,
+    spectrum_frequencies: Vec<u16>,
+    spectrum_levels: Vec<f32>,
+    spectrum_output: Option<String>,
+    spectrum_error: Option<String>,
     volume_input: String,
     volume_input_dirty: bool,
     pending_volume: Option<u8>,
@@ -104,16 +122,30 @@ struct App {
 impl App {
     fn boot() -> Self {
         let (backend_tx, backend_events, cancel_connect) = backend::spawn_backend();
+        let playback_status_events = media_controls::monitor();
+        let (spectrum_tx, spectrum_events) = spectrum::spawn();
         let mut app = Self {
             page: Page::Overview,
             status: "Not connected".into(),
             connected_devices: Vec::new(),
             selected_model: "Edifier speaker".into(),
             speaker: protocol::SpeakerState::default(),
+            last_nonzero_volume: None,
             low_cut: 20,
             slope: 0,
             acoustic_space: 0,
             desktop_control: false,
+            is_playing: false,
+            playback_error: None,
+            playback_status_error: None,
+            playback_status_events,
+            spectrum_tx,
+            spectrum_events,
+            spectrum_capture_active: false,
+            spectrum_frequencies: Vec::new(),
+            spectrum_levels: Vec::new(),
+            spectrum_output: None,
+            spectrum_error: None,
             volume_input: String::new(),
             volume_input_dirty: false,
             pending_volume: None,
@@ -140,7 +172,10 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::SelectPage(page) => self.page = page,
+            Message::SelectPage(page) => {
+                self.page = page;
+                self.sync_spectrum_capture();
+            }
             Message::FindSpeaker => self.find_speaker(),
             Message::StopConnect => {
                 self.cancel_connect.store(true, Ordering::Relaxed);
@@ -167,6 +202,13 @@ impl App {
                         .saturating_add(1)
                         .min(self.speaker.volume_max),
                 );
+            }
+            Message::ToggleSpeakerMute => {
+                if let Some(volume) =
+                    mute_target_volume(self.speaker.volume, self.last_nonzero_volume)
+                {
+                    self.set_volume(volume);
+                }
             }
             Message::Mode(mode) => {
                 self.pending_mode = Some(mode);
@@ -251,6 +293,9 @@ impl App {
                 self.desktop_control = value;
                 self.pending_desktop = Some(value);
                 self.send_tuning(None, None, None, Some(value));
+            }
+            Message::Playback(action) => {
+                self.playback_error = media_controls::send(action).err();
             }
         }
         Task::none()
@@ -414,7 +459,12 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick)
+        let refresh_interval = if self.spectrum_capture_active {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(100)
+        };
+        iced::time::every(refresh_interval).map(|_| Message::Tick)
     }
 
     fn find_speaker(&mut self) {
@@ -440,6 +490,15 @@ impl App {
     }
 
     fn poll(&mut self) {
+        while let Ok(status) = self.playback_status_events.try_recv() {
+            match status {
+                Ok(is_playing) => {
+                    self.is_playing = is_playing;
+                    self.playback_status_error = None;
+                }
+                Err(error) => self.playback_status_error = Some(error),
+            }
+        }
         if let Some(rx) = &self.device_query {
             if let Ok(inventory) = rx.try_recv() {
                 self.connected_devices = inventory.rows;
@@ -493,6 +552,59 @@ impl App {
                     self.status = error;
                 }
             }
+        }
+        while let Ok(event) = self.spectrum_events.try_recv() {
+            match event {
+                CaptureEvent::Started(output) => {
+                    self.spectrum_output = Some(output);
+                    self.spectrum_error = None;
+                }
+                CaptureEvent::Levels(levels) => self.spectrum_levels = levels,
+                CaptureEvent::Error(error) => {
+                    self.spectrum_output = None;
+                    self.spectrum_levels.fill(0.0);
+                    self.spectrum_error = Some(error);
+                }
+            }
+        }
+        self.sync_spectrum_capture();
+    }
+
+    fn sync_spectrum_capture(&mut self) {
+        let frequencies: Vec<u16> = self
+            .speaker
+            .eq_bands
+            .iter()
+            .map(|band| band.frequency)
+            .collect();
+        let should_capture = self.page == Page::Equalizer
+            && self.speaker.connected
+            && !self.connecting
+            && !frequencies.is_empty();
+
+        if should_capture
+            && (!self.spectrum_capture_active || self.spectrum_frequencies != frequencies)
+        {
+            self.spectrum_frequencies = frequencies.clone();
+            self.spectrum_capture_active = true;
+            self.spectrum_levels = vec![0.0; frequencies.len()];
+            self.spectrum_output = None;
+            self.spectrum_error = None;
+            if self
+                .spectrum_tx
+                .send(CaptureCommand::Start { frequencies })
+                .is_err()
+            {
+                self.spectrum_error = Some("The local audio analyzer is unavailable.".into());
+            }
+        } else if !should_capture && self.spectrum_capture_active {
+            if self.spectrum_tx.send(CaptureCommand::Stop).is_err() {
+                self.spectrum_error = Some("The local audio analyzer stopped unexpectedly.".into());
+            }
+            self.spectrum_capture_active = false;
+            self.spectrum_frequencies.clear();
+            self.spectrum_levels.clear();
+            self.spectrum_output = None;
         }
     }
 
@@ -550,6 +662,9 @@ impl App {
                 state.desktop_control = Some(expected);
             }
         }
+        if state.volume > 0 {
+            self.last_nonzero_volume = Some(state.volume);
+        }
         self.speaker = state;
         if !self.volume_input_dirty {
             self.volume_input = self.speaker.volume.to_string();
@@ -562,6 +677,9 @@ impl App {
 
     fn set_volume(&mut self, value: u8) {
         let value = value.min(self.speaker.volume_max);
+        if value > 0 {
+            self.last_nonzero_volume = Some(value);
+        }
         self.speaker.volume = value;
         self.volume_input = value.to_string();
         self.volume_input_dirty = false;
@@ -612,25 +730,25 @@ impl App {
         } else {
             self.status.clone()
         };
+        let model_name = if self.speaker.model.is_empty() {
+            "Speaker"
+        } else {
+            self.speaker.model.as_str()
+        };
         let header = container(
             row![
-                text("EDIFIER DESKTOP CONNECT").size(18),
-                text(if self.speaker.model.is_empty() {
-                    "Speaker"
-                } else {
-                    &self.speaker.model
-                })
-                .size(20),
+                column![
+                    text("EDIFIER")
+                        .size(11)
+                        .color(Color::from_rgb(0.48, 0.68, 0.98)),
+                    text("Desktop Connect").size(19),
+                ]
+                .spacing(2),
+                text(model_name)
+                    .size(13)
+                    .color(Color::from_rgba(0.78, 0.84, 0.92, 0.68)),
                 Space::new().width(Length::Fill),
-                tooltip(
-                    text(status_caption)
-                        .size(12)
-                        .width(Length::FillPortion(2))
-                        .align_x(text::Alignment::Right)
-                        .wrapping(text::Wrapping::Word),
-                    text(self.status.as_str()),
-                    tooltip::Position::Bottom,
-                ),
+                status_pill(status_caption, self.speaker.connected),
                 button(text(if self.connecting {
                     "Stop"
                 } else if self.speaker.connected {
@@ -649,35 +767,60 @@ impl App {
             .spacing(16)
             .align_y(Alignment::Center),
         )
-        .padding([16, 24])
-        .width(Length::Fill);
+        .padding([14, 24])
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.055, 0.071, 0.094))),
+            ..container::Style::default()
+        });
 
         let navigation = container(
             column![
                 text("WORKSPACE")
                     .size(12)
                     .color(Color::from_rgba(0.72, 0.76, 0.84, 0.62)),
-                nav_button("◉", "Overview", Page::Overview, self.page),
-                nav_button("☷", "Equalizer", Page::Equalizer, self.page),
-                nav_button("⌖", "Room", Page::Room, self.page),
-                nav_button("▣", "Device", Page::Device, self.page),
+                nav_button(
+                    include_bytes!("../assets/icons/nav-overview.svg"),
+                    "Overview",
+                    Page::Overview,
+                    self.page
+                ),
+                nav_button(
+                    include_bytes!("../assets/icons/nav-equalizer.svg"),
+                    "Equalizer",
+                    Page::Equalizer,
+                    self.page
+                ),
+                nav_button(
+                    include_bytes!("../assets/icons/nav-room.svg"),
+                    "Room",
+                    Page::Room,
+                    self.page
+                ),
+                nav_button(
+                    include_bytes!("../assets/icons/nav-device.svg"),
+                    "Device",
+                    Page::Device,
+                    self.page
+                ),
                 Space::new().height(Length::Fill),
-                text(if self.speaker.connected {
-                    "● Connected"
-                } else {
-                    "○ Disconnected"
-                })
-                .size(14)
-                .color(Color::from_rgba(0.72, 0.76, 0.84, 0.72)),
+                status_pill(
+                    if self.speaker.connected {
+                        "Connected".to_owned()
+                    } else {
+                        "Disconnected".to_owned()
+                    },
+                    self.speaker.connected,
+                ),
             ]
             .spacing(8)
-            .padding(24)
+            .padding([22, 16])
             .height(Length::Fill),
         )
         .width(Length::Fixed(220.0))
         .height(Length::Fill)
         .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.075, 0.087, 0.105))),
+            background: Some(Background::Color(Color::from_rgb(0.047, 0.063, 0.082))),
             ..container::Style::default()
         });
 
@@ -712,15 +855,24 @@ impl App {
         };
         let body = row![navigation, rule::vertical(1), content_area].height(Length::Fill);
 
-        container(column![header, body].height(Length::Fill))
+        container(column![header, rule::horizontal(1), body].height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.055, 0.071, 0.094))),
+                ..container::Style::default()
+            })
             .into()
     }
 
     fn overview(&self) -> Element<'_, Message> {
         if !self.speaker.connected {
-            return self.connection_empty_state();
+            return column![
+                page_heading("Overview", "Speaker status and controls"),
+                self.connection_empty_state(),
+            ]
+            .spacing(20)
+            .into();
         }
         let address = self
             .connected_devices
@@ -743,23 +895,21 @@ impl App {
         } else {
             self.speaker.model.as_str()
         };
-        let device_visual = device_visual(device_model, 260.0);
+        let device_visual = device_visual(device_model, 230.0);
         let connection = card(
             column![
-                text("SPEAKER").size(16),
+                section_label("CONNECTED SPEAKER"),
                 device_visual,
-                text(format!("{device_model} connected")).size(24),
-                tooltip(
-                    text(address),
-                    text("Windows audio endpoint"),
-                    tooltip::Position::Bottom
-                ),
+                text(device_model).size(23),
+                text(address)
+                    .size(12)
+                    .color(Color::from_rgba(0.78, 0.84, 0.92, 0.62)),
             ]
-            .spacing(12),
+            .spacing(10),
         );
         let controls = card(
             column![
-                text("CURRENT SOUND").size(16),
+                section_label("SOUND CONTROLS"),
                 row![
                     metric("Mode", current_mode),
                     metric("Volume", volume),
@@ -785,14 +935,45 @@ impl App {
                         .style(button::secondary),
                 ]
                 .spacing(12),
+                section_label("PLAYBACK"),
+                row![
+                    button(svg_icon(include_bytes!("../assets/icons/previous.svg")))
+                        .on_press(Message::Playback(MediaAction::Previous))
+                        .padding(12)
+                        .style(button::secondary),
+                    button(svg_icon(if self.is_playing {
+                        include_bytes!("../assets/icons/pause.svg")
+                    } else {
+                        include_bytes!("../assets/icons/play.svg")
+                    }))
+                    .on_press(Message::Playback(MediaAction::PlayPause))
+                    .padding(12)
+                    .style(button::primary),
+                    button(svg_icon(include_bytes!("../assets/icons/next.svg")))
+                        .on_press(Message::Playback(MediaAction::Next))
+                        .padding(12)
+                        .style(button::secondary),
+                ]
+                .spacing(8),
+                if let Some(error) = self
+                    .playback_error
+                    .as_ref()
+                    .or(self.playback_status_error.as_ref())
+                {
+                    text(error.as_str())
+                        .size(12)
+                        .color(Color::from_rgb(0.95, 0.42, 0.38))
+                } else {
+                    text("")
+                },
             ]
             .spacing(16),
         );
         column![
-            text("Overview").size(24),
+            page_heading("Overview", "Speaker status and controls"),
             row![connection, controls].spacing(16)
         ]
-        .spacing(16)
+        .spacing(20)
         .height(Length::Fill)
         .into()
     }
@@ -823,7 +1004,8 @@ impl App {
         };
         let panel = container(
             column![
-                text(title).size(24),
+                svg_icon_sized(include_bytes!("../assets/icons/nav-device.svg"), 34.0),
+                text(title).size(22),
                 text(detail)
                     .size(14)
                     .color(Color::from_rgba(0.78, 0.81, 0.87, 0.72)),
@@ -831,8 +1013,8 @@ impl App {
             ]
             .width(Length::Fill)
             .align_x(Alignment::Center)
-            .spacing(16)
-            .padding(24),
+            .spacing(14)
+            .padding(28),
         )
         .max_width(560)
         .width(Length::Fill)
@@ -852,21 +1034,28 @@ impl App {
             .align_y(Alignment::End)
             .height(Length::Fixed(280.0));
         for (index, band) in self.speaker.eq_bands.iter().enumerate() {
+            let spectrum_level = self.spectrum_levels.get(index).copied().unwrap_or(0.0);
+            let gain_db = eq_gain_db(band.gain, self.speaker.eq_gain_max);
             let slider = vertical_slider(
                 0u8..=self.speaker.eq_gain_max.max(1),
                 band.gain,
                 move |gain| Message::EqPreview(index, gain),
             )
             .on_release(Message::EqCommit(index))
+            .width(EQ_BAND_BAR_WIDTH)
             .height(Length::Fixed(205.0));
             let item = column![
-                text(format!("{}", band.gain)).size(14),
-                slider,
-                tooltip(
-                    text(format_freq(band.frequency)),
-                    text(format!("{} Hz", band.frequency)),
-                    tooltip::Position::Bottom
-                ),
+                text(format!("{gain_db:+.1}")).size(14),
+                stack![
+                    spectrum_backdrop(spectrum_level, gain_db > 0.0),
+                    spectrum_adjustment(spectrum_level, gain_db),
+                    slider
+                ]
+                .width(Length::Fixed(EQ_BAND_BAR_WIDTH))
+                .height(Length::Fixed(205.0)),
+                text(format_freq(band.frequency))
+                    .size(12)
+                    .color(Color::from_rgba(0.78, 0.84, 0.92, 0.68)),
             ]
             .align_x(Alignment::Center)
             .spacing(8)
@@ -874,7 +1063,27 @@ impl App {
             bands = bands.push(item);
         }
         let eq_controls: Element<'_, Message> = if self.speaker.connected {
-            container(bands).width(Length::Fill).into()
+            let spectrum_status: Element<'_, Message> = if let Some(error) = &self.spectrum_error {
+                text(error.as_str())
+                    .size(12)
+                    .color(Color::from_rgb(0.95, 0.42, 0.38))
+                    .into()
+            } else if let Some(output) = &self.spectrum_output {
+                text(format!(
+                    "Live input from {output} · darker = boost estimate, lighter = cut estimate · audio local, not saved"
+                ))
+                .size(12)
+                .color(Color::from_rgba(0.78, 0.81, 0.87, 0.62))
+                .into()
+            } else {
+                text("Starting local spectrum analysis…")
+                    .size(12)
+                    .color(Color::from_rgba(0.78, 0.81, 0.87, 0.62))
+                    .into()
+            };
+            container(column![bands, spectrum_status].spacing(8))
+                .width(Length::Fill)
+                .into()
         } else {
             self.connection_prompt("Connect to edit EQ")
         };
@@ -938,9 +1147,7 @@ impl App {
             container(
                 column![
                     row![
-                        text("CUSTOM EQ")
-                            .size(16)
-                            .color(Color::from_rgba(0.78, 0.81, 0.87, 0.55)),
+                        section_label("CUSTOM EQ"),
                         Space::new().width(Length::Fill),
                         text(if mode == Some(0) {
                             "Monitor mode"
@@ -976,7 +1183,7 @@ impl App {
                 ]
                 .spacing(16),
             )
-            .padding(16)
+            .padding(20)
             .width(Length::Fill)
             .style(inactive_card_style)
             .into()
@@ -984,7 +1191,7 @@ impl App {
             card(
                 column![
                     row![
-                        text("CUSTOM EQ").size(16),
+                        section_label("CUSTOM EQ"),
                         Space::new().width(Length::Fill),
                         text(if self.speaker.connected {
                             &self.speaker.eq_name
@@ -995,7 +1202,7 @@ impl App {
                         .color(Color::from_rgba(0.78, 0.81, 0.87, 0.62))
                     ],
                     eq_controls,
-                    text("PRESETS").size(13),
+                    section_label("PRESETS"),
                     preset_row,
                     history,
                     save_row,
@@ -1005,22 +1212,22 @@ impl App {
             )
         };
         column![
-            text("Equalizer").size(24),
-            card(column![text("SOUND MODE").size(16), modes].spacing(12)),
-            card(column![text("VOLUME").size(16), self.volume_row()].spacing(12)),
+            page_heading("Equalizer", "Shape the speaker response"),
+            card(column![section_label("SOUND MODE"), modes].spacing(12)),
+            card(column![section_label("VOLUME"), self.volume_row()].spacing(12)),
             eq_panel,
         ]
-        .spacing(16)
+        .spacing(20)
         .into()
     }
 
     fn room(&self) -> Element<'_, Message> {
         if !self.speaker.connected {
             return column![
-                text("Room tuning").size(24),
+                page_heading("Room tuning", "Adjust placement compensation and filters"),
                 self.connection_prompt("Connect to edit room tuning"),
             ]
-            .spacing(16)
+            .spacing(20)
             .into();
         }
         let low_control: Element<'_, Message> = if self.speaker.connected {
@@ -1040,11 +1247,7 @@ impl App {
         };
         let low = card(
             column![
-                tooltip(
-                    text("LOW CUT").size(16),
-                    text("High-pass filter cutoff frequency."),
-                    tooltip::Position::Bottom
-                ),
+                section_label("LOW CUT"),
                 text(format!("{} Hz", self.low_cut)).size(22),
                 low_control,
                 text("Slope").size(14),
@@ -1060,11 +1263,7 @@ impl App {
         );
         let space = card(
             column![
-                tooltip(
-                    text("ACOUSTIC SPACE").size(16),
-                    text("Reduces bass buildup from nearby boundaries."),
-                    tooltip::Position::Bottom
-                ),
+                section_label("ACOUSTIC SPACE"),
                 text(format!("{} dB", -(self.acoustic_space as i8))).size(22),
                 space_control,
             ]
@@ -1072,11 +1271,7 @@ impl App {
         );
         let desktop = card(
             column![
-                tooltip(
-                    text("DESKTOP CONTROL").size(16),
-                    text("Compensates for reflections from the work surface."),
-                    tooltip::Position::Bottom
-                ),
+                section_label("DESKTOP CONTROL"),
                 text(if self.desktop_control { "On" } else { "Off" }).size(22),
                 button(if self.desktop_control {
                     "Turn off"
@@ -1093,10 +1288,15 @@ impl App {
             .spacing(12),
         );
         column![
-            text("Room tuning").size(24),
-            row![low, space, desktop].spacing(16),
+            page_heading("Room tuning", "Adjust placement compensation and filters"),
+            row![
+                container(low).width(Length::FillPortion(2)),
+                container(space).width(Length::FillPortion(1)),
+                container(desktop).width(Length::FillPortion(1)),
+            ]
+            .spacing(20),
         ]
-        .spacing(16)
+        .spacing(20)
         .into()
     }
 
@@ -1117,16 +1317,26 @@ impl App {
             .map(|entry| entry.split("  ·  ").take(4).collect::<Vec<_>>().join(" · "))
             .unwrap_or_else(|| "—".into());
         column![
-            text("Device").size(24),
+            page_heading("Device", "Connection and firmware details"),
             card(row![model, firmware, metric("Windows device", endpoint)].spacing(24)),
-            tooltip(text("About control support").size(12).color(Color::from_rgba(0.78, 0.81, 0.87, 0.68)), text("Profiles currently cover the MR3 and MR5. Other ConneX speakers use different BLE services or settings and need their own verified profile."), tooltip::Position::Bottom),
-        ].spacing(16).into()
+            card(
+                column![
+                    section_label("CONTROL SUPPORT"),
+                    text("Verified controls are available for the MR3 and MR5. Other ConneX models need a tested profile.")
+                        .size(14)
+                        .color(Color::from_rgba(0.78, 0.84, 0.92, 0.72)),
+                ]
+                .spacing(8),
+            ),
+        ]
+        .spacing(20)
+        .into()
     }
 
     fn connection_prompt(&self, title: &'static str) -> Element<'_, Message> {
         card(
             column![
-                text("◉").size(28).color(Color::from_rgb(0.48, 0.68, 0.98)),
+                svg_icon_sized(include_bytes!("../assets/icons/nav-device.svg"), 30.0),
                 text(title).size(18),
                 text("Connect the speaker over Bluetooth to load its controls.")
                     .size(14)
@@ -1143,34 +1353,47 @@ impl App {
 
     fn volume_row(&self) -> Element<'_, Message> {
         let enabled = self.speaker.connected;
+        let muted = self.speaker.volume == 0;
+        let mute_enabled = enabled && (!muted || self.last_nonzero_volume.is_some());
         let value = if self.speaker.volume_max > 0 {
             self.speaker.volume_max.to_string()
         } else {
             "—".into()
         };
-        let minus = button(text("−").size(18))
+        let minus = button(svg_icon(include_bytes!("../assets/icons/volume-minus.svg")))
             .on_press_maybe(enabled.then_some(Message::VolumeDown))
-            .padding([8, 16])
+            .padding(12)
             .style(button::secondary);
         let input = text_input("0", &self.volume_input)
             .on_input_maybe(enabled.then_some(Message::VolumeInput as fn(String) -> Message))
             .on_submit_maybe(enabled.then_some(Message::VolumeCommit))
             .size(14)
             .width(Length::Fixed(76.0));
-        let plus = button(text("+").size(18)).on_press_maybe(enabled.then_some(Message::VolumeUp));
-        let plus = plus.padding([8, 16]).style(button::secondary);
+        let plus = button(svg_icon(include_bytes!("../assets/icons/volume-plus.svg")))
+            .on_press_maybe(enabled.then_some(Message::VolumeUp))
+            .padding(12)
+            .style(button::secondary);
+        let mute = tooltip(
+            button(svg_icon(if muted {
+                include_bytes!("../assets/icons/volume.svg")
+            } else {
+                include_bytes!("../assets/icons/volume-muted.svg")
+            }))
+            .on_press_maybe(mute_enabled.then_some(Message::ToggleSpeakerMute))
+            .padding(12)
+            .style(button::secondary),
+            text(if muted {
+                "Restore speaker volume"
+            } else {
+                "Mute speaker"
+            }),
+            tooltip::Position::Bottom,
+        );
         row![
-            tooltip(
-                minus,
-                text("Decrease by one step").size(12),
-                tooltip::Position::Bottom
-            ),
+            minus,
             input,
-            tooltip(
-                plus,
-                text("Increase by one step").size(12),
-                tooltip::Position::Bottom
-            ),
+            plus,
+            mute,
             text(format!("/ {value}")).size(14),
         ]
         .spacing(8)
@@ -1179,27 +1402,218 @@ impl App {
     }
 }
 
+fn svg_icon(bytes: &'static [u8]) -> Element<'static, Message> {
+    svg_icon_sized(bytes, 20.0)
+}
+
+fn svg_icon_sized(bytes: &'static [u8], size: f32) -> Element<'static, Message> {
+    svg(svg::Handle::from_memory(bytes.to_vec()))
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .into()
+}
+
+const EQ_BAND_BAR_WIDTH: f32 = 64.0;
+const EQ_BAND_BAR_HEIGHT: f32 = 205.0;
+
+fn spectrum_backdrop(level: f32, opaque: bool) -> Element<'static, Message> {
+    let level = level.clamp(0.0, 1.0);
+    let shade_height = EQ_BAND_BAR_HEIGHT * level;
+    let shade = if opaque {
+        Color::from_rgb(0.45, 0.72, 0.96)
+    } else {
+        Color::from_rgba(0.45, 0.72, 0.96, 0.3)
+    };
+    spectrum_segment(
+        EQ_BAND_BAR_HEIGHT - shade_height,
+        shade_height,
+        Background::Color(shade),
+    )
+}
+
+fn spectrum_adjustment(level: f32, gain_db: f32) -> Element<'static, Message> {
+    let level = level.clamp(0.0, 1.0);
+    let adjusted_level = expected_spectrum_level(level, gain_db);
+    let (top_offset, fill_height, background) = if gain_db > 0.0 {
+        (
+            EQ_BAND_BAR_HEIGHT * (1.0 - adjusted_level),
+            EQ_BAND_BAR_HEIGHT * (adjusted_level - level),
+            spectrum_gradient(
+                Color::from_rgb(0.15, 0.37, 0.65),
+                Color::from_rgb(0.12, 0.3, 0.56),
+            ),
+        )
+    } else if gain_db < 0.0 {
+        (
+            EQ_BAND_BAR_HEIGHT * (1.0 - adjusted_level),
+            EQ_BAND_BAR_HEIGHT * adjusted_level,
+            spectrum_gradient(
+                Color::from_rgba(0.78, 0.92, 1.0, 0.72),
+                Color::from_rgba(0.56, 0.8, 1.0, 0.48),
+            ),
+        )
+    } else {
+        (
+            EQ_BAND_BAR_HEIGHT,
+            0.0,
+            Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.0)),
+        )
+    };
+    spectrum_segment(top_offset, fill_height, background)
+}
+
+fn spectrum_segment(
+    top_offset: f32,
+    fill_height: f32,
+    background: Background,
+) -> Element<'static, Message> {
+    container(
+        column![
+            Space::new().height(Length::Fixed(top_offset)),
+            container(Space::new().height(Length::Fixed(fill_height)))
+                .width(Length::Fixed(EQ_BAND_BAR_WIDTH))
+                .style(move |_| container::Style {
+                    background: Some(background),
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                }),
+        ]
+        .width(Length::Fixed(EQ_BAND_BAR_WIDTH))
+        .height(Length::Fixed(EQ_BAND_BAR_HEIGHT)),
+    )
+    .width(Length::Fixed(EQ_BAND_BAR_WIDTH))
+    .height(Length::Fixed(EQ_BAND_BAR_HEIGHT))
+    .into()
+}
+
+fn spectrum_gradient(top: Color, bottom: Color) -> Background {
+    Background::Gradient(
+        iced::gradient::Linear::new(std::f32::consts::FRAC_PI_2)
+            .add_stop(0.0, top)
+            .add_stop(1.0, bottom)
+            .into(),
+    )
+}
+
+fn eq_gain_db(gain: u8, gain_max: u8) -> f32 {
+    (f32::from(gain) - f32::from(gain_max) / 2.0) * 0.5
+}
+
+fn expected_spectrum_level(level: f32, gain_db: f32) -> f32 {
+    (level.clamp(0.0, 1.0) + gain_db / DISPLAY_RANGE_DB).clamp(0.0, 1.0)
+}
+
+fn mute_target_volume(current: u8, last_nonzero: Option<u8>) -> Option<u8> {
+    if current > 0 {
+        Some(0)
+    } else {
+        last_nonzero.filter(|volume| *volume > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{eq_gain_db, expected_spectrum_level, mute_target_volume, DISPLAY_RANGE_DB};
+
+    #[test]
+    fn mute_sets_speaker_volume_to_zero() {
+        assert_eq!(mute_target_volume(18, Some(18)), Some(0));
+    }
+
+    #[test]
+    fn unmute_restores_last_nonzero_speaker_volume() {
+        assert_eq!(mute_target_volume(0, Some(18)), Some(18));
+    }
+
+    #[test]
+    fn mute_cannot_restore_without_a_previous_level() {
+        assert_eq!(mute_target_volume(0, None), None);
+        assert_eq!(mute_target_volume(0, Some(0)), None);
+    }
+
+    #[test]
+    fn eq_gain_steps_map_to_expected_decibels() {
+        assert_eq!(eq_gain_db(10, 20), 0.0);
+        assert_eq!(eq_gain_db(16, 20), 3.0);
+        assert_eq!(eq_gain_db(4, 20), -3.0);
+    }
+
+    #[test]
+    fn expected_spectrum_level_applies_and_clamps_eq_gain() {
+        let raw_level = 0.5;
+        let boosted = expected_spectrum_level(raw_level, 3.0);
+        let cut = expected_spectrum_level(raw_level, -3.0);
+
+        assert!((boosted - (raw_level + 3.0 / DISPLAY_RANGE_DB)).abs() < f32::EPSILON * 4.0);
+        assert!((cut - (raw_level - 3.0 / DISPLAY_RANGE_DB)).abs() < f32::EPSILON * 4.0);
+        assert_eq!(expected_spectrum_level(0.99, 3.0), 1.0);
+        assert_eq!(expected_spectrum_level(0.01, -3.0), 0.0);
+    }
+}
+
 fn nav_button(
-    icon: &'static str,
+    icon: &'static [u8],
     label: &'static str,
     page: Page,
     selected: Page,
 ) -> Element<'static, Message> {
     let control = button(
-        row![
-            text(icon).size(16).width(Length::Fixed(20.0)),
-            text(label).size(14)
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+        row![svg_icon(icon), text(label).size(14),]
+            .spacing(12)
+            .align_y(Alignment::Center),
     )
     .on_press(Message::SelectPage(page))
     .width(Length::Fill)
-    .padding([12, 16]);
+    .padding([11, 13]);
     if page == selected {
-        control.style(button::primary).into()
+        control.style(nav_selected_style).into()
     } else {
-        control.style(button::text).into()
+        control.style(nav_idle_style).into()
+    }
+}
+
+fn nav_selected_style(_: &Theme, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered => Color::from_rgb(0.13, 0.22, 0.34),
+        button::Status::Pressed => Color::from_rgb(0.09, 0.16, 0.25),
+        button::Status::Active | button::Status::Disabled => Color::from_rgb(0.105, 0.18, 0.28),
+    };
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: Color::from_rgb(0.82, 0.9, 1.0),
+        border: Border {
+            color: Color::from_rgba(0.45, 0.64, 0.88, 0.14),
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+fn nav_idle_style(_: &Theme, status: button::Status) -> button::Style {
+    let (background, text_color) = match status {
+        button::Status::Hovered => (
+            Some(Background::Color(Color::from_rgb(0.09, 0.12, 0.16))),
+            Color::from_rgb(0.88, 0.91, 0.96),
+        ),
+        button::Status::Pressed => (
+            Some(Background::Color(Color::from_rgb(0.075, 0.1, 0.14))),
+            Color::from_rgb(0.88, 0.91, 0.96),
+        ),
+        button::Status::Active => (None, Color::from_rgb(0.67, 0.73, 0.82)),
+        button::Status::Disabled => (None, Color::from_rgb(0.42, 0.47, 0.55)),
+    };
+    button::Style {
+        background,
+        text_color,
+        border: Border {
+            radius: 10.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
     }
 }
 
@@ -1301,12 +1715,15 @@ fn device_visual(model: &str, height: f32) -> Element<'static, Message> {
             .content_fit(iced::ContentFit::Contain)
             .into()
     } else {
-        container(text("◉").size(48).color(Color::from_rgb(0.48, 0.68, 0.98)))
-            .width(Length::Fill)
-            .height(Length::Fixed(height))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .into()
+        container(svg_icon_sized(
+            include_bytes!("../assets/icons/nav-device.svg"),
+            48.0,
+        ))
+        .width(Length::Fill)
+        .height(Length::Fixed(height))
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into()
     }
 }
 
@@ -1336,7 +1753,7 @@ fn slope_button(index: u8, selected: u8, enabled: bool) -> Element<'static, Mess
     let db = [6, 12, 18, 24][index as usize];
     let button = button(text(format!("−{db}")).size(14))
         .on_press_maybe(enabled.then_some(Message::Slope(index)))
-        .padding([8, 16]);
+        .padding([8, 10]);
     if index == selected {
         button.style(button::primary).into()
     } else {
@@ -1357,15 +1774,83 @@ fn metric(label: impl ToString, value: impl ToString) -> Element<'static, Messag
 
 fn format_freq(frequency: u16) -> String {
     if frequency >= 1000 {
-        format!("{}k", frequency / 1000)
+        let khz = f32::from(frequency) / 1000.0;
+        if frequency % 1000 == 0 {
+            format!("{} kHz", frequency / 1000)
+        } else {
+            format!("{khz:.1} kHz")
+        }
     } else {
-        frequency.to_string()
+        format!("{frequency} Hz")
     }
+}
+
+fn page_heading(title: &'static str, subtitle: &'static str) -> Element<'static, Message> {
+    column![
+        text(title).size(28),
+        text(subtitle)
+            .size(14)
+            .color(Color::from_rgba(0.72, 0.79, 0.89, 0.68)),
+    ]
+    .spacing(4)
+    .into()
+}
+
+fn section_label(label: &'static str) -> Element<'static, Message> {
+    text(label)
+        .size(12)
+        .color(Color::from_rgba(0.68, 0.76, 0.88, 0.68))
+        .into()
+}
+
+fn status_pill(label: String, connected: bool) -> Element<'static, Message> {
+    let dot_color = if connected {
+        Color::from_rgb(0.35, 0.82, 0.61)
+    } else {
+        Color::from_rgb(0.48, 0.56, 0.68)
+    };
+    let background = if connected {
+        Color::from_rgba(0.14, 0.34, 0.27, 0.42)
+    } else {
+        Color::from_rgba(0.18, 0.23, 0.3, 0.5)
+    };
+    container(
+        row![
+            container(
+                Space::new()
+                    .width(Length::Fixed(7.0))
+                    .height(Length::Fixed(7.0))
+            )
+            .style(move |_| container::Style {
+                background: Some(Background::Color(dot_color)),
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            }),
+            text(label)
+                .size(12)
+                .color(Color::from_rgba(0.88, 0.92, 0.97, 0.88)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([7, 10])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(background)),
+        border: Border {
+            radius: 8.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    })
+    .into()
 }
 
 fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(content)
-        .padding(16)
+        .padding(20)
         .width(Length::Fill)
         .style(card_style)
         .into()
@@ -1373,11 +1858,11 @@ fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
 
 fn card_style(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(Color::from_rgb(0.105, 0.12, 0.145))),
+        background: Some(Background::Color(Color::from_rgb(0.078, 0.098, 0.125))),
         border: Border {
-            color: Color::from_rgba(0.68, 0.73, 0.82, 0.15),
+            color: Color::from_rgba(0.55, 0.65, 0.8, 0.14),
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 14.0.into(),
         },
         ..container::Style::default()
     }
@@ -1385,11 +1870,11 @@ fn card_style(_: &Theme) -> container::Style {
 
 fn inactive_card_style(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(Color::from_rgb(0.085, 0.095, 0.11))),
+        background: Some(Background::Color(Color::from_rgb(0.063, 0.078, 0.098))),
         border: Border {
-            color: Color::from_rgba(0.68, 0.73, 0.82, 0.1),
+            color: Color::from_rgba(0.55, 0.65, 0.8, 0.1),
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 14.0.into(),
         },
         ..container::Style::default()
     }

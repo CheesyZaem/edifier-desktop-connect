@@ -10,12 +10,14 @@ Edifier Desktop Connect is a Windows desktop companion for Edifier speakers that
 - Current verified profiles: MR3 and MR5. The profile supplies its GATT service, EQ band count, and gain scale.
 - The Overview includes product images for MR3, MR4.5, MR5, M60, M90, S880DB MKII, and R2750DB MKII. Image matching is independent of control support; only verified BLE profiles receive commands.
 - Sound mode, volume, custom EQ, low cutoff, filter slope, acoustic space, and desktop control for supported profiles.
+- Overview playback buttons use the active Windows media session for playback status and send standard Windows media keys for track transport. The mute button sets the speaker volume to zero and restores its previous level when toggled back on.
+- The Equalizer shows a local live spectrum from the Windows default output at up to 30 updates per second while the page is open and the speaker is connected. The output device can be any Windows endpoint, including a PC output feeding the speaker's 3.5 mm input. The regular shade shows captured input; a darker extension estimates positive speaker EQ gain, and a lighter foreground estimates negative gain. This is a dB-based estimate, not a measurement after the speaker's DSP. Audio is analyzed in memory and not saved; the spectrum shows frequency energy, not track identity, and cannot capture audio from an analog source that bypasses the PC output.
 - EQ and acoustic changes are written to the speaker and read back.
 - The connect action checks the connected Windows audio endpoint and locates its matching Edifier BLE control beacon. Firmware flashing and power-off are not implemented.
 
 ConneX is not one universal BLE protocol. MR3 and MR5 share command patterns but use different GATT service IDs and EQ ranges, so the app selects a verified profile after service discovery. Other ConneX models can use different frame formats, EQ records, and controls; they are detected as Edifier devices but are not sent unverified commands. New models should be added with a device profile based on tested community documentation or hardware verification.
 
-Bluetooth audio pairing in Windows and the BLE control connection are distinct. The main action queries Windows for a connected Edifier audio endpoint, then performs a short targeted lookup using that device's Edifier manufacturer data. First setup may require briefly pressing the speaker's Bluetooth button so it advertises the control endpoint.
+Bluetooth audio pairing in Windows and the BLE control connection are distinct. The main action queries Windows for a connected Edifier audio endpoint, subscribes to BLE discovery events, then scans for up to 20 seconds for the matching manufacturer data or an `EDIFIER BLE` name. This avoids repeatedly polling the full nearby-device list and gives slower advertisements time to arrive. First setup may require briefly pressing the speaker's Bluetooth button so it advertises the control endpoint.
 
 ## Build on Windows
 
