@@ -55,6 +55,7 @@ pub enum BackendEvent {
         state: SpeakerState,
         revision: Option<u64>,
     },
+    RefreshError(String),
     Error(String),
     Disconnected,
 }
@@ -84,9 +85,13 @@ pub fn spawn_backend() -> (
             cancel_connect: worker_cancel,
         };
         loop {
-            match command_rx.recv() {
+            match command_rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(command) => runtime.block_on(backend.handle(command)),
-                Err(_) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) if backend.session.is_some() => {
+                    runtime.block_on(backend.refresh_controls());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     });
@@ -100,6 +105,18 @@ struct Backend {
 }
 
 impl Backend {
+    async fn refresh_controls(&mut self) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        match session.refresh_controls().await {
+            Ok(()) => self.publish_state(None),
+            Err(error) => {
+                let _ = self.events.send(BackendEvent::RefreshError(error));
+            }
+        }
+    }
+
     async fn handle(&mut self, command: BackendCommand) {
         match command {
             BackendCommand::Connect { classic_address } => self.connect(classic_address).await,
@@ -427,6 +444,13 @@ impl Session {
                 "The speaker control link opened, but it did not return complete control state."
                     .into(),
             );
+        }
+        Ok(())
+    }
+
+    async fn refresh_controls(&mut self) -> Result<(), String> {
+        for command in [0x66, 0xD5] {
+            self.query(command).await?;
         }
         Ok(())
     }

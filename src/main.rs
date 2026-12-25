@@ -5,13 +5,17 @@ mod media_controls;
 mod protocol;
 mod spectrum;
 mod storage;
+mod tray;
 
 use backend::{BackendCommand, BackendEvent};
 use iced::widget::{
-    button, column, container, image, row, rule, scrollable, slider, stack, svg, text, text_input,
-    tooltip, vertical_slider, Space,
+    button, canvas, column, container, image, row, rule, scrollable, slider, stack, svg, text,
+    text_input, tooltip, vertical_slider, Space,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
+use iced::{
+    Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Size, Subscription,
+    Task, Theme,
+};
 use media_controls::MediaAction;
 use spectrum::{CaptureCommand, CaptureEvent, DISPLAY_RANGE_DB};
 use std::sync::mpsc::{Receiver, Sender};
@@ -27,6 +31,7 @@ enum Page {
     Equalizer,
     Room,
     Device,
+    Settings,
 }
 
 #[derive(Default)]
@@ -64,6 +69,13 @@ enum Message {
     AcousticSpaceCommit,
     DesktopControl(bool),
     Playback(MediaAction),
+    AutoConnectOnStartup(bool),
+    OpenOnStartup(bool),
+    MinimizeToTray(bool),
+    WindowOpened(iced::window::Id),
+    LatestWindow(Option<iced::window::Id>),
+    WindowHandle(Result<u64, String>),
+    CloseRequested(iced::window::Id),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -115,6 +127,12 @@ struct App {
     backend_events: Receiver<BackendEvent>,
     cancel_connect: Arc<AtomicBool>,
     user_data: storage::UserData,
+    settings_error: Option<String>,
+    settings_toggle_progress: [f32; 3],
+    tray: Option<tray::Tray>,
+    window_handle: Option<u64>,
+    window_handle_lookup_pending: bool,
+    pending_hide_window: Option<iced::window::Id>,
     profile_name: String,
     drag_start: Option<storage::EqSnapshot>,
 }
@@ -124,6 +142,13 @@ impl App {
         let (backend_tx, backend_events, cancel_connect) = backend::spawn_backend();
         let playback_status_events = media_controls::monitor();
         let (spectrum_tx, spectrum_events) = spectrum::spawn();
+        let user_data = storage::UserData::load();
+        let startup_error = user_data
+            .settings
+            .open_on_startup
+            .then(|| storage::set_launch_on_startup(true).err())
+            .flatten();
+        let settings_toggle_progress = setting_toggle_targets(user_data.settings);
         let mut app = Self {
             page: Page::Overview,
             status: "Not connected".into(),
@@ -162,11 +187,19 @@ impl App {
             backend_tx,
             backend_events,
             cancel_connect,
-            user_data: storage::UserData::load(),
+            user_data,
+            settings_error: startup_error,
+            settings_toggle_progress,
+            tray: None,
+            window_handle: None,
+            window_handle_lookup_pending: false,
+            pending_hide_window: None,
             profile_name: String::new(),
             drag_start: None,
         };
-        app.find_speaker();
+        if app.user_data.settings.auto_connect {
+            app.find_speaker();
+        }
         app
     }
 
@@ -184,7 +217,7 @@ impl App {
                 self.status = "Stopping connection…".into();
                 let _ = self.backend_tx.send(BackendCommand::Disconnect);
             }
-            Message::Tick => self.poll(),
+            Message::Tick => return self.poll(),
             Message::VolumeInput(value) => {
                 self.volume_input = value.chars().filter(char::is_ascii_digit).take(3).collect();
                 self.volume_input_dirty = true;
@@ -296,6 +329,99 @@ impl App {
             }
             Message::Playback(action) => {
                 self.playback_error = media_controls::send(action).err();
+            }
+            Message::AutoConnectOnStartup(enabled) => {
+                let previous = self.user_data.settings;
+                self.user_data.settings.auto_connect = enabled;
+                self.persist_settings(previous);
+            }
+            Message::OpenOnStartup(enabled) => {
+                let previous = self.user_data.settings;
+                if let Err(error) = storage::set_launch_on_startup(enabled) {
+                    self.settings_error = Some(error);
+                } else {
+                    self.user_data.settings.open_on_startup = enabled;
+                    if !self.persist_settings(previous) {
+                        if let Err(error) = storage::set_launch_on_startup(previous.open_on_startup)
+                        {
+                            self.settings_error = Some(format!(
+                                "{} Windows startup registration could not be restored: {error}",
+                                self.settings_error
+                                    .as_deref()
+                                    .unwrap_or("Settings could not be saved.")
+                            ));
+                        }
+                    }
+                }
+            }
+            Message::MinimizeToTray(enabled) => {
+                let previous = self.user_data.settings;
+                if enabled {
+                    if let Err(error) = self.ensure_tray() {
+                        self.settings_error = Some(error);
+                        return Task::none();
+                    }
+                }
+                self.user_data.settings.minimize_to_tray = enabled;
+                if self.persist_settings(previous) {
+                    if !enabled {
+                        self.tray = None;
+                    }
+                } else if !previous.minimize_to_tray {
+                    self.tray = None;
+                }
+            }
+            Message::WindowOpened(id) => {
+                self.window_handle_lookup_pending = true;
+                return window_handle_task(id);
+            }
+            Message::LatestWindow(Some(id)) => {
+                self.window_handle_lookup_pending = true;
+                return window_handle_task(id);
+            }
+            Message::LatestWindow(None) => self.window_handle_lookup_pending = false,
+            Message::WindowHandle(result) => match result {
+                Ok(raw_handle) => {
+                    self.window_handle = Some(raw_handle);
+                    self.window_handle_lookup_pending = false;
+                    if let Some(id) = self.pending_hide_window.take() {
+                        if self.user_data.settings.minimize_to_tray {
+                            if let Err(error) = self.ensure_tray() {
+                                self.settings_error = Some(error);
+                                return Task::none();
+                            }
+                            if let Err(error) = tray::hide_window(raw_handle) {
+                                self.settings_error = Some(error);
+                            }
+                        } else {
+                            return iced::window::close(id);
+                        }
+                    }
+                    self.sync_tray();
+                }
+                Err(error) => {
+                    self.settings_error = Some(error);
+                    self.window_handle_lookup_pending = true;
+                    self.pending_hide_window = None;
+                }
+            },
+            Message::CloseRequested(id) => {
+                if self.user_data.settings.minimize_to_tray {
+                    if let Err(error) = self.ensure_tray() {
+                        self.settings_error = Some(error);
+                        return Task::none();
+                    }
+                    if let Some(raw_handle) = self.window_handle {
+                        if let Err(error) = tray::hide_window(raw_handle) {
+                            self.settings_error = Some(error);
+                        }
+                        return Task::none();
+                    }
+                    self.pending_hide_window = Some(id);
+                    self.window_handle_lookup_pending = true;
+                    return window_handle_task(id);
+                }
+                return iced::window::close(id);
             }
         }
         Task::none()
@@ -459,12 +585,23 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let refresh_interval = if self.spectrum_capture_active {
+        let toggles_animating = self
+            .settings_toggle_progress
+            .iter()
+            .zip(setting_toggle_targets(self.user_data.settings))
+            .any(|(progress, target)| (progress - target).abs() > 0.01);
+        let refresh_interval = if toggles_animating {
+            Duration::from_millis(16)
+        } else if self.spectrum_capture_active {
             Duration::from_millis(33)
         } else {
             Duration::from_millis(100)
         };
-        iced::time::every(refresh_interval).map(|_| Message::Tick)
+        Subscription::batch([
+            iced::time::every(refresh_interval).map(|_| Message::Tick),
+            iced::window::open_events().map(Message::WindowOpened),
+            iced::window::close_requests().map(Message::CloseRequested),
+        ])
     }
 
     fn find_speaker(&mut self) {
@@ -489,7 +626,27 @@ impl App {
         });
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self) -> Task<Message> {
+        self.advance_settings_toggle_animations();
+        if self.user_data.settings.minimize_to_tray
+            && self.window_handle.is_none()
+            && !self.window_handle_lookup_pending
+        {
+            self.window_handle_lookup_pending = true;
+            return iced::window::latest().map(Message::LatestWindow);
+        }
+        for event in tray::poll_events() {
+            match event {
+                tray::Event::Open => {
+                    if let Some(raw_handle) = self.window_handle {
+                        if let Err(error) = tray::show_window(raw_handle) {
+                            self.settings_error = Some(error);
+                        }
+                    }
+                }
+                tray::Event::Quit => return iced::exit(),
+            }
+        }
         while let Ok(status) = self.playback_status_events.try_recv() {
             match status {
                 Ok(is_playing) => {
@@ -546,6 +703,9 @@ impl App {
                     self.merge_speaker_state(state);
                     self.status = "Connected".into();
                 }
+                BackendEvent::RefreshError(error) => {
+                    self.status = format!("Connected · refresh failed: {error}");
+                }
                 BackendEvent::Error(error) => {
                     self.connecting = false;
                     self.speaker.connected = false;
@@ -568,6 +728,51 @@ impl App {
             }
         }
         self.sync_spectrum_capture();
+        Task::none()
+    }
+
+    fn advance_settings_toggle_animations(&mut self) {
+        for (progress, target) in self
+            .settings_toggle_progress
+            .iter_mut()
+            .zip(setting_toggle_targets(self.user_data.settings))
+        {
+            *progress += (target - *progress) * 0.35;
+            if (target - *progress).abs() < 0.01 {
+                *progress = target;
+            }
+        }
+    }
+
+    fn persist_settings(&mut self, previous: storage::AppSettings) -> bool {
+        match self.user_data.save() {
+            Ok(()) => {
+                self.settings_error = None;
+                true
+            }
+            Err(error) => {
+                self.user_data.settings = previous;
+                self.settings_error = Some(format!("Could not save settings: {error}"));
+                false
+            }
+        }
+    }
+
+    fn ensure_tray(&mut self) -> Result<(), String> {
+        if self.tray.is_none() {
+            self.tray = Some(tray::create()?);
+        }
+        Ok(())
+    }
+
+    fn sync_tray(&mut self) {
+        if self.user_data.settings.minimize_to_tray {
+            if let Err(error) = self.ensure_tray() {
+                self.settings_error = Some(error);
+            }
+        } else {
+            self.tray = None;
+        }
     }
 
     fn sync_spectrum_capture(&mut self) {
@@ -803,6 +1008,12 @@ impl App {
                     Page::Device,
                     self.page
                 ),
+                nav_button(
+                    include_bytes!("../assets/icons/nav-settings.svg"),
+                    "Settings",
+                    Page::Settings,
+                    self.page
+                ),
                 Space::new().height(Length::Fill),
                 status_pill(
                     if self.speaker.connected {
@@ -829,6 +1040,7 @@ impl App {
             Page::Equalizer => self.equalizer(),
             Page::Room => self.room(),
             Page::Device => self.device(),
+            Page::Settings => self.settings_page(),
         };
         let center_empty_state = self.page == Page::Overview && !self.speaker.connected;
         let content_area = if center_empty_state {
@@ -1333,6 +1545,53 @@ impl App {
         .into()
     }
 
+    fn settings_page(&self) -> Element<'_, Message> {
+        let startup_and_tray = card(
+            column![
+                section_label("STARTUP"),
+                settings_row(
+                    "Auto connect to device",
+                    "Look for the connected speaker and control link when the app starts.",
+                    self.user_data.settings.auto_connect,
+                    self.settings_toggle_progress[0],
+                    Message::AutoConnectOnStartup,
+                ),
+                rule::horizontal(1),
+                settings_row(
+                    "Open application on startup",
+                    "Launch Edifier Desktop Connect when you sign in to Windows.",
+                    self.user_data.settings.open_on_startup,
+                    self.settings_toggle_progress[1],
+                    Message::OpenOnStartup,
+                ),
+                rule::horizontal(1),
+                settings_row(
+                    "Close to system tray",
+                    "Keep the app running when its window is closed. Use the tray menu to reopen or exit.",
+                    self.user_data.settings.minimize_to_tray,
+                    self.settings_toggle_progress[2],
+                    Message::MinimizeToTray,
+                ),
+            ]
+            .spacing(16),
+        );
+        let feedback: Element<'_, Message> = if let Some(error) = &self.settings_error {
+            text(error.as_str())
+                .size(13)
+                .color(Color::from_rgb(0.95, 0.42, 0.38))
+                .into()
+        } else {
+            Space::new().height(Length::Fixed(1.0)).into()
+        };
+        column![
+            page_heading("Settings", "Choose how the app starts and stays available"),
+            startup_and_tray,
+            feedback,
+        ]
+        .spacing(20)
+        .into()
+    }
+
     fn connection_prompt(&self, title: &'static str) -> Element<'_, Message> {
         card(
             column![
@@ -1404,6 +1663,21 @@ impl App {
 
 fn svg_icon(bytes: &'static [u8]) -> Element<'static, Message> {
     svg_icon_sized(bytes, 20.0)
+}
+
+fn window_handle_task(id: iced::window::Id) -> Task<Message> {
+    iced::window::run(id, |window| {
+        use iced::window::raw_window_handle::RawWindowHandle;
+
+        let result = window
+            .window_handle()
+            .map_err(|error| format!("Could not access the application window: {error}"))
+            .and_then(|handle| match handle.as_raw() {
+                RawWindowHandle::Win32(handle) => Ok(handle.hwnd.get() as usize as u64),
+                _ => Err("The system tray requires a Windows application window.".into()),
+            });
+        Message::WindowHandle(result)
+    })
 }
 
 fn svg_icon_sized(bytes: &'static [u8], size: f32) -> Element<'static, Message> {
@@ -1709,10 +1983,9 @@ fn device_image(model: &str) -> Option<image::Handle> {
 
 fn device_visual(model: &str, height: f32) -> Element<'static, Message> {
     if let Some(handle) = device_image(model) {
-        image::Image::new(handle)
+        canvas::Canvas::new(ProductImage { handle })
             .width(Length::Fill)
             .height(Length::Fixed(height))
-            .content_fit(iced::ContentFit::Contain)
             .into()
     } else {
         container(svg_icon_sized(
@@ -1724,6 +1997,38 @@ fn device_visual(model: &str, height: f32) -> Element<'static, Message> {
         .center_x(Length::Fill)
         .center_y(Length::Fill)
         .into()
+    }
+}
+
+struct ProductImage {
+    handle: image::Handle,
+}
+
+impl canvas::Program<Message> for ProductImage {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let image_size = bounds.width.min(bounds.height);
+        frame.draw_image(
+            Rectangle::new(
+                Point::new(
+                    (bounds.width - image_size) / 2.0,
+                    (bounds.height - image_size) / 2.0,
+                ),
+                Size::new(image_size, image_size),
+            ),
+            &self.handle,
+        );
+
+        vec![frame.into_geometry()]
     }
 }
 
@@ -1801,6 +2106,93 @@ fn section_label(label: &'static str) -> Element<'static, Message> {
         .size(12)
         .color(Color::from_rgba(0.68, 0.76, 0.88, 0.68))
         .into()
+}
+
+fn settings_row<'a>(
+    title: &'static str,
+    description: &'static str,
+    enabled: bool,
+    toggle_progress: f32,
+    on_toggle: impl Fn(bool) -> Message + 'a,
+) -> Element<'a, Message> {
+    row![
+        column![
+            text(title).size(15),
+            text(description)
+                .size(13)
+                .color(Color::from_rgba(0.72, 0.79, 0.89, 0.68)),
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+        settings_toggle(toggle_progress, enabled, on_toggle),
+    ]
+    .spacing(18)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+fn settings_toggle<'a>(
+    progress: f32,
+    enabled: bool,
+    on_toggle: impl Fn(bool) -> Message + 'a,
+) -> Element<'a, Message> {
+    let progress = progress.clamp(0.0, 1.0);
+    let track_color = Color::from_rgb(
+        0.19 + progress * 0.13,
+        0.23 + progress * 0.45,
+        0.29 + progress * 0.18,
+    );
+    let track = container(
+        row![
+            Space::new().width(Length::Fixed(progress * 20.0)),
+            container(Space::new())
+                .width(Length::Fixed(16.0))
+                .height(Length::Fixed(16.0))
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.94, 0.96, 0.99))),
+                    border: Border {
+                        radius: 8.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                }),
+        ]
+        .width(Length::Fixed(36.0))
+        .height(Length::Fixed(16.0))
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(42.0))
+    .height(Length::Fixed(24.0))
+    .padding(3)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(track_color)),
+        border: Border {
+            radius: 12.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    });
+
+    button(track)
+        .width(Length::Fixed(42.0))
+        .height(Length::Fixed(24.0))
+        .padding(0)
+        .style(|_, _| button::Style {
+            background: None,
+            border: Border::default(),
+            ..button::Style::default()
+        })
+        .on_press(on_toggle(!enabled))
+        .into()
+}
+
+fn setting_toggle_targets(settings: storage::AppSettings) -> [f32; 3] {
+    [
+        if settings.auto_connect { 1.0 } else { 0.0 },
+        if settings.open_on_startup { 1.0 } else { 0.0 },
+        if settings.minimize_to_tray { 1.0 } else { 0.0 },
+    ]
 }
 
 fn status_pill(label: String, connected: bool) -> Element<'static, Message> {
@@ -2003,6 +2395,7 @@ fn main() -> iced::Result {
             ),
             ..Default::default()
         })
+        .exit_on_close_request(false)
         .theme(|_: &App| Theme::Dark)
         .subscription(App::subscription)
         .run()
