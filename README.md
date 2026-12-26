@@ -13,7 +13,7 @@ Edifier Desktop Connect is a Windows desktop companion for Edifier speakers that
 - Sound mode, volume, custom EQ, low cutoff, filter slope, acoustic space, and desktop control for supported profiles.
 - Overview playback buttons use the active Windows media session for playback status and send standard Windows media keys for track transport. The mute button sets the speaker volume to zero and restores its previous level when toggled back on.
 - The Equalizer shows a local live spectrum from the Windows default output at up to 30 updates per second while the page is open and the speaker is connected. The output device can be any Windows endpoint, including a PC output feeding the speaker's 3.5 mm input. The regular shade shows captured input; a darker extension estimates positive speaker EQ gain, and a lighter foreground estimates negative gain. This is a dB-based estimate, not a measurement after the speaker's DSP. Audio is analyzed in memory and not saved; the spectrum shows frequency energy, not track identity, and cannot capture audio from an analog source that bypasses the PC output.
-- Settings control automatic speaker connection, Windows sign-in startup, and closing to the system tray. When tray behavior is enabled, the tray menu can reopen or exit the app.
+- Settings control automatic speaker connection, Windows sign-in startup, and closing to the system tray. Windows sign-in startup opens directly to the tray; the tray menu can reopen or exit the app.
 - EQ and acoustic changes are written to the speaker and read back.
 - The connect action checks the connected Windows audio endpoint and locates its matching Edifier BLE control beacon. Firmware flashing and power-off are not implemented.
 

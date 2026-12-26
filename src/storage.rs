@@ -1,5 +1,7 @@
 use std::{fs, path::PathBuf};
 
+pub const START_MINIMIZED_ARGUMENT: &str = "--start-minimized";
+
 #[derive(Clone, Debug)]
 pub struct EqSnapshot {
     pub model: String,
@@ -141,7 +143,7 @@ pub fn set_launch_on_startup(enabled: bool) -> Result<(), String> {
             .map_err(|error| format!("Could not enable Windows startup: {error}"))?;
         let executable = std::env::current_exe()
             .map_err(|error| format!("Could not locate the application executable: {error}"))?;
-        let command = format!("\"{}\"", executable.display());
+        let command = format!("\"{}\" {}", executable.display(), START_MINIMIZED_ARGUMENT);
         run_key
             .set_value(APP_VALUE, &command)
             .map_err(|error| format!("Could not enable Windows startup: {error}"))

@@ -129,6 +129,7 @@ struct App {
     user_data: storage::UserData,
     settings_error: Option<String>,
     settings_toggle_progress: [f32; 3],
+    start_hidden: bool,
     tray: Option<tray::Tray>,
     window_handle: Option<u64>,
     window_handle_lookup_pending: bool,
@@ -138,7 +139,7 @@ struct App {
 }
 
 impl App {
-    fn boot() -> Self {
+    fn boot(start_hidden: bool) -> Self {
         let (backend_tx, backend_events, cancel_connect) = backend::spawn_backend();
         let playback_status_events = media_controls::monitor();
         let (spectrum_tx, spectrum_events) = spectrum::spawn();
@@ -190,6 +191,7 @@ impl App {
             user_data,
             settings_error: startup_error,
             settings_toggle_progress,
+            start_hidden,
             tray: None,
             window_handle: None,
             window_handle_lookup_pending: false,
@@ -197,6 +199,11 @@ impl App {
             profile_name: String::new(),
             drag_start: None,
         };
+        if start_hidden {
+            if let Err(error) = app.ensure_tray() {
+                app.settings_error = Some(error);
+            }
+        }
         if app.user_data.settings.auto_connect {
             app.find_speaker();
         }
@@ -384,6 +391,23 @@ impl App {
                 Ok(raw_handle) => {
                     self.window_handle = Some(raw_handle);
                     self.window_handle_lookup_pending = false;
+                    if self.start_hidden {
+                        match self
+                            .ensure_tray()
+                            .and_then(|()| tray::hide_window(raw_handle))
+                        {
+                            Ok(()) => self.start_hidden = false,
+                            Err(error) => {
+                                self.settings_error = Some(match tray::show_window(raw_handle) {
+                                    Ok(()) => error,
+                                    Err(show_error) => {
+                                        format!("{error}; could not show the window: {show_error}")
+                                    }
+                                });
+                                self.start_hidden = false;
+                            }
+                        }
+                    }
                     if let Some(id) = self.pending_hide_window.take() {
                         if self.user_data.settings.minimize_to_tray {
                             if let Err(error) = self.ensure_tray() {
@@ -628,7 +652,7 @@ impl App {
 
     fn poll(&mut self) -> Task<Message> {
         self.advance_settings_toggle_animations();
-        if self.user_data.settings.minimize_to_tray
+        if (self.start_hidden || self.user_data.settings.minimize_to_tray)
             && self.window_handle.is_none()
             && !self.window_handle_lookup_pending
         {
@@ -1826,6 +1850,23 @@ mod tests {
         assert_eq!(expected_spectrum_level(0.99, 3.0), 1.0);
         assert_eq!(expected_spectrum_level(0.01, -3.0), 0.0);
     }
+
+    #[test]
+    fn startup_argument_requests_hidden_launch() {
+        let args = [
+            std::ffi::OsString::from("edifier-desktop-connect.exe"),
+            std::ffi::OsString::from(super::storage::START_MINIMIZED_ARGUMENT),
+        ];
+
+        assert!(super::starts_in_tray(args));
+    }
+
+    #[test]
+    fn ordinary_launch_does_not_start_hidden() {
+        let args = [std::ffi::OsString::from("edifier-desktop-connect.exe")];
+
+        assert!(!super::starts_in_tray(args));
+    }
 }
 
 fn nav_button(
@@ -2380,11 +2421,18 @@ fn format_bt_address(address: u64) -> String {
         .join(":")
 }
 
+fn starts_in_tray(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    args.into_iter()
+        .any(|arg| arg == storage::START_MINIMIZED_ARGUMENT)
+}
+
 fn main() -> iced::Result {
-    iced::application(App::boot, App::update, App::view)
+    let start_hidden = starts_in_tray(std::env::args_os().skip(1));
+    iced::application(move || App::boot(start_hidden), App::update, App::view)
         .title("Edifier Desktop Connect")
         .window_size(iced::Size::new(1040.0, 740.0))
         .window(iced::window::Settings {
+            visible: !start_hidden,
             icon: Some(
                 iced::window::icon::from_rgba(
                     include_bytes!("../assets/edifier-icon.rgba").to_vec(),

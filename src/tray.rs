@@ -20,7 +20,7 @@ pub fn create() -> Result<Tray, String> {
     };
 
     let menu = Menu::new();
-    let open = MenuItem::with_id("open", "Open Edifier Desktop Connect", true, None);
+    let open = MenuItem::with_id("open", "Open", true, None);
     let quit = MenuItem::with_id("quit", "Exit", true, None);
     menu.append(&open)
         .map_err(|error| format!("Could not create the tray menu: {error}"))?;
